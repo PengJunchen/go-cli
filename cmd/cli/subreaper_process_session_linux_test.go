@@ -19,10 +19,30 @@ import (
 	"github.com/pengjunchen/go-cli/internal/tools"
 )
 
+const subreaperHandoffBinaryEnvironment = "GO_CLI_REAPER_HANDOFF_TEST_BINARY"
+
+func TestStandaloneSubreaperLinuxHandoffLauncher(t *testing.T) {
+	binary := os.Getenv(subreaperHandoffBinaryEnvironment)
+	if binary == "" {
+		return
+	}
+	separator := slices.Index(os.Args, "--")
+	require.GreaterOrEqual(t, separator, 0)
+	require.Less(t, separator+1, len(os.Args))
+	require.NoError(t, prepareSubreaperStdioOnlyFixture())
+	require.NoError(t, os.Unsetenv(subreaperHandoffBinaryEnvironment))
+	// Keep this process's PID as the signal target for the real CLI.
+	require.NoError(t, syscall.Exec(binary, append([]string{binary}, os.Args[separator+1:]...), os.Environ()))
+}
+
 func TestStandaloneSubreaperLinuxReleasesProcessSessionHandoff(t *testing.T) {
-	fixture := newDurableCLIBinaryFixtureWithTools(t, buildCLIBinary(t), false, []string{"process_session"})
+	binary := buildCLIBinary(t)
+	launcher, err := os.Executable()
+	require.NoError(t, err)
+	fixture := newDurableCLIBinaryFixtureWithTools(t, launcher, false, []string{"process_session"})
 	t.Cleanup(fixture.server.Close)
-	fixture.childEnv = append(fixture.childEnv, subreaperEnvironment+"=1")
+	fixture.childEnv = append(fixture.childEnv, subreaperEnvironment+"=1",
+		subreaperStdioOnlyFixtureEnvironment+"=1", subreaperHandoffBinaryEnvironment+"="+binary)
 	marker := filepath.Join(fixture.workDir, "process-session.pid")
 	fixture.peer.setResponsePlan(
 		durableCLIToolCall("start-background-check", "process_session", map[string]string{
@@ -33,6 +53,7 @@ func TestStandaloneSubreaperLinuxReleasesProcessSessionHandoff(t *testing.T) {
 	)
 
 	command, stdout, stderr, wait := fixture.start(t,
+		"-test.run=^TestStandaloneSubreaperLinuxHandoffLauncher$", "--",
 		"prompt", "-provider=openai", "-output=json", "-approve=auto", "-no-sandbox", "Start a background check")
 	var handoff tools.ProcessSessionHandoff
 	deadline := time.After(10 * time.Second)
