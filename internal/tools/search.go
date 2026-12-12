@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
-	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/pengjunchen/go-cli/internal/tracing"
 )
@@ -388,7 +386,7 @@ func toolQueryIdentifiers(query string) iter.Seq[string] {
 // follow-ups. Only the protected stock selector may use prior input this way.
 // Its catalog is the current request's scoped snapshot; the returned text is
 // for ranking and conveys no dispatch authority or search promotions.
-func ToolSearchWindowQuery(ctx context.Context, ranker TopToolsProvider, pinned, prior []string, anchor, current string) string {
+func ToolSearchWindowQuery(ctx context.Context, ranker TopToolsProvider, prior []string, anchor, current string) string {
 	view, ok := ranker.(interface {
 		preparedToolCore() *preparedToolDefinition
 	})
@@ -404,193 +402,141 @@ func ToolSearchWindowQuery(ctx context.Context, ranker TopToolsProvider, pinned,
 	if !ok || search == nil || search.reg == nil || !scoped || !synchronousToolSearchRegistry(search.reg) {
 		return current
 	}
-	names := make(map[string]bool, len(catalog.definitions))
-	for _, definition := range catalog.definitions {
-		if definition != nil {
-			name := definition.Name()
-			// An isolated name or code span is explicit. In prose, avoid giving
-			// fixed coding tools such as read a second meaning as ordinary verbs.
-			names[strings.ToLower(name)] = !slices.Contains(pinned, name) && !IsPreparedStockToolDefinition(definition, name)
+	if !isWeakToolFollowUp(current) {
+		return normalizeToolWindowQuery(current, catalog.definitions)
+	}
+	for index := len(prior) - 1; index >= 0; index-- {
+		if text := prior[index]; !isWeakToolFollowUp(text) && !unavailableNamedToolIntent(text, catalog.definitions) {
+			return normalizeToolWindowQuery(text, catalog.definitions)
 		}
 	}
-	var topics *toolTopicIndex
-	seenQueries := make(map[string]bool)
-	for i := len(prior); i >= 0; i-- {
-		query := current
-		if i < len(prior) {
-			query = prior[i]
-		}
-		if len(query) > MaxToolWindowInputBytes {
-			return current
-		}
-		if seenQueries[query] {
-			continue
-		}
-		seenQueries[query] = true
-		lower := strings.ToLower(strings.TrimSpace(query))
-		for identifier := range toolQueryIdentifiers(lower) {
-			plain, exists := names[identifier]
-			if exists && (plain || identifier == lower || strings.ContainsAny(identifier, "_-") || strings.Contains(lower, "`"+identifier+"`")) {
-				return query
-			}
-		}
-		words := toolTopicTerms(lower)
-		if len(words) == 0 {
-			continue
-		}
-		if topics == nil {
-			topics = indexToolTopics(catalog.definitions)
-		}
-		if selected, strong := topics.match(words); strong {
-			if selected >= 0 {
-				// Give the ordinary ranker the supported tool's exact name. The
-				// hint is local to ranking and is never added to a user message.
-				return query + "\n" + catalog.definitions[selected].Name()
-			}
-			return query
-		}
-	}
-	if anchor != "" {
+	if anchor != "" && !unavailableNamedToolIntent(anchor, catalog.definitions) {
 		return anchor
 	}
 	return current
 }
 
-const (
-	// MaxToolWindowInputBytes limits analysis of one input for window reuse.
-	// Oversized current requests still go through ordinary tool ranking.
-	MaxToolWindowInputBytes      = 32 * 1024
-	maxToolTopicDescriptionBytes = 512
-	maxSpecificToolTopicMatches  = 4
-)
+// MaxToolWindowInputBytes limits one input for window reuse. Oversized
+// current requests still go through ordinary tool ranking.
+const MaxToolWindowInputBytes = 32 * 1024
 
-func toolTopicWords(text string) []string {
-	return strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
-}
-
-// toolTopicTerms provides overlapping trigrams for non-Latin text so a short
-// phrase can match inside a longer word run without a language dictionary.
-func toolTopicTerms(text string) []string {
-	words := toolTopicWords(text)
-	for _, word := range words {
-		if utf8.RuneCountInString(word) == len(word) {
-			continue
-		}
-		runes := []rune(word)
-		for end := 3; end <= len(runes); end++ {
-			part := runes[end-3 : end]
-			if unicode.Is(unicode.Latin, part[0]) || unicode.Is(unicode.Latin, part[1]) || unicode.Is(unicode.Latin, part[2]) {
-				continue
-			}
-			words = append(words, string(part))
+// A standalone compound name after "use" can refer to a tool from a prior
+// scope. A missing tool gives the follow-up no reusable ranking intent.
+func unavailableNamedToolIntent(text string, catalog []ToolDefinition) bool {
+	name, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(text)), "use ")
+	name = strings.Trim(strings.TrimSpace(name), "\x60.!?")
+	if !ok || !strings.ContainsAny(name, "_-") || !queryNamesTool(name, name) {
+		return false
+	}
+	for _, definition := range catalog {
+		if definition != nil && strings.EqualFold(definition.Name(), name) {
+			return false
 		}
 	}
-	return words
+	return true
 }
 
-type toolTopicIndex struct {
-	names     map[string][]int
-	summaries map[string][]int
-	text      []string
-}
-
-func indexToolTopics(definitions []ToolDefinition) *toolTopicIndex {
-	index := &toolTopicIndex{names: make(map[string][]int), summaries: make(map[string][]int), text: make([]string, len(definitions))}
-	for i, definition := range definitions {
+// Normal ranking receives complete natural-language requests unchanged. This
+// fallback repairs one punctuation-marked word or an unsegmented non-Latin
+// run when exactly one current description supports the spelling.
+func normalizeToolWindowQuery(query string, catalog []ToolDefinition) string {
+	text := strings.ToLower(strings.TrimSpace(query))
+	term := strings.TrimFunc(text, unicode.IsPunct)
+	if len(term) < 4 || len(term) > 96 || strings.ContainsFunc(term, func(r rune) bool { return !unicode.IsLetter(r) }) {
+		return query
+	}
+	var forms []string
+	if term != text {
+		forms = append(forms, term)
+	}
+	if !strings.ContainsFunc(term, func(r rune) bool { return unicode.Is(unicode.Latin, r) }) {
+		const phraseWidth = 4
+		chars := []rune(term)
+		for i := phraseWidth; i <= len(chars); i++ {
+			forms = append(forms, string(chars[i-phraseWidth:i]))
+		}
+	}
+	if len(forms) == 0 {
+		return query
+	}
+	var match string
+	for _, definition := range catalog {
 		if definition == nil || definition.Name() == "tool_search" {
 			continue
 		}
-		indexToolTopicParts(index.names, toolTopicWords(strings.ToLower(definition.Name())), i)
-		description := definition.Description()
-		description = description[:min(len(description), maxToolTopicDescriptionBytes)]
-		// Keep the signal in short tool summaries. Long argument examples
-		// or usage notes carry common vocabulary unrelated to tool choice.
-		description, _, _ = strings.Cut(description, "\n")
-		description, _, _ = strings.Cut(description, "Args:")
-		index.text[i] = strings.ToLower(description)
-		indexToolTopicParts(index.summaries, toolTopicTerms(index.text[i]), i)
-	}
-	return index
-}
-
-func indexToolTopicParts(index map[string][]int, words []string, tool int) {
-	for _, word := range words {
-		postings := index[word]
-		if len(word) >= 4 && len(postings) <= maxSpecificToolTopicMatches && (len(postings) == 0 || postings[len(postings)-1] != tool) {
-			index[word] = append(postings, tool)
+		summary := definition.Description()
+		summary, _, _ = strings.Cut(summary[:min(512, len(summary))], "\n")
+		summary = strings.ToLower(summary)
+		if strings.Contains(summary, text) {
+			return query
 		}
-	}
-}
-
-// named matches whole tool-name components or a shorter component at the
-// beginning of a query word. The length cap bounds prefix probes for long words.
-func (topics *toolTopicIndex) named(word string) []int {
-	for size := len(word); size >= 4 && size <= 32; size-- {
-		if postings := topics.names[word[:size]]; len(postings) > 0 {
-			if len(postings) <= maxSpecificToolTopicMatches {
-				return postings
-			}
-			break
-		}
-	}
-	return nil
-}
-
-type toolTopicEvidence struct {
-	nameParts int
-	summary   int
-	nameWord  string
-	specific  bool
-}
-
-func (topics *toolTopicIndex) match(words []string) (int, bool) {
-	seen := make(map[string]bool)
-	matched := make(map[int]toolTopicEvidence)
-	for _, word := range words {
-		if seen[word] || len(word) < 4 {
-			continue
-		}
-		seen[word] = true
-		for _, tool := range topics.named(word) {
-			evidence := matched[tool]
-			evidence.nameParts++
-			evidence.nameWord = word
-			matched[tool] = evidence
-		}
-		postings := topics.summaries[word]
-		if len(postings) <= maxSpecificToolTopicMatches {
-			for _, tool := range postings {
-				evidence := matched[tool]
-				evidence.summary++
-				evidence.specific = evidence.specific || (len(postings) == 1 && utf8.RuneCountInString(word) >= 8)
-				matched[tool] = evidence
-			}
-		}
-	}
-	best, bestScore := -1, 0
-	for tool, evidence := range matched {
-		if evidence.nameParts == 1 && evidence.summary < 2 {
-			// A common verb can corroborate a single grounded name part. It
-			// cannot independently mark a domain or propose another tool.
-			for _, word := range toolTopicWords(topics.text[tool]) {
-				if len(word) >= 4 && word != evidence.nameWord && seen[word] {
-					evidence.summary = 2
-					break
+		for _, form := range forms {
+			if strings.Contains(summary, form) {
+				if match != "" {
+					return query
 				}
+				match = definition.Name()
+				break
 			}
 		}
-		if evidence.nameParts < 2 && evidence.summary < 2 && !evidence.specific {
-			continue
-		}
-		score := 3*evidence.nameParts + evidence.summary
-		switch {
-		case score > bestScore:
-			best, bestScore = tool, score
-		case score == bestScore:
-			best = -1
+	}
+	if match != "" {
+		return query + "\n" + match
+	}
+	return query
+}
+
+// isWeakToolFollowUp requires a continuation action and otherwise only accepts
+// words that refer back to the existing work. Unfamiliar text keeps its own
+// ordinary ranking, including requests with an explicit tool or new action.
+func isWeakToolFollowUp(text string) bool {
+	if len(text) > 256 || strings.ContainsAny(text, "`_-/") {
+		return false
+	}
+	continues := false
+	words := strings.FieldsFuncSeq(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+	for word := range words {
+		switch word {
+		case "continue", "proceed", "resume", "keep", "finish", "complete", "working", "go", "going", "do":
+			continues = true
+		case "please", "can", "could", "you", "me", "with", "on", "and", "the", "this", "that", "it",
+			"same", "current", "task", "goal", "approach", "job", "thread", "next", "report", "back",
+			"tell", "what", "found", "thanks", "thank", "still", "read", "following":
+		default:
+			valid, follows := weakChineseToolFollowUp(word)
+			if !valid {
+				return false
+			}
+			continues = continues || follows
 		}
 	}
-	return best, bestScore > 0
+	return continues
+}
+
+func weakChineseToolFollowUp(word string) (valid, follows bool) {
+	for word != "" {
+		if rest, ok := strings.CutPrefix(word, "继续"); ok {
+			word, follows = rest, true
+			continue
+		}
+		if rest, ok := strings.CutPrefix(word, "接着"); ok {
+			word, follows = rest, true
+			continue
+		}
+		var consumed bool
+		for _, part := range []string{"完成", "处理", "当前", "这个", "那个", "任务", "目标", "一下", "请", "先", "把", "它", "做", "完"} {
+			if rest, ok := strings.CutPrefix(word, part); ok {
+				word, consumed = rest, true
+				break
+			}
+		}
+		if !consumed {
+			return false, false
+		}
+	}
+	return true, follows
 }
 
 // TopTools returns the top-K tools ranked by Score against the query.

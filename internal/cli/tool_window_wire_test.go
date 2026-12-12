@@ -81,8 +81,20 @@ func TestCLIToolWindowReusesProviderPrefixAcrossResumes(t *testing.T) {
 }
 
 func TestCLIToolWindowRecognizesShortNaturalDomainShifts(t *testing.T) {
-	for _, tc := range []struct{ query, tool string }{{"List goals", "goal_list"}, {"List tasks", "task_list"}, {"Show differences", "git_diff"}} {
-		t.Run(tc.tool, func(t *testing.T) {
+	for _, tc := range []struct{ query, tool string }{
+		{"Please continue with this task", ""},
+		{"Please continue with the same goal.", ""},
+		{"Keep working on the current task.", ""},
+		{"请继续完成当前任务", ""},
+		{"List goals", "goal_list"},
+		{"List tasks", "task_list"},
+		{"Please list this task", "task_list"},
+		{"Show differences", "git_diff"},
+		{"Which goals are open?", "goal_list"},
+		{"List all open objectives", "goal_list"},
+		{"Show the changes", "git_diff"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
 			configureDurableCLISessionTest(t)
 			t.Chdir(t.TempDir())
 			const response = `{"choices":[{"message":{"role":"assistant","content":"ack"}}]}`
@@ -101,15 +113,24 @@ func TestCLIToolWindowRecognizesShortNaturalDomainShifts(t *testing.T) {
 			bodies := script.requestBodies()
 			require.Len(t, bodies, 3)
 			var requests [3]struct {
+				Messages []struct {
+					Content json.RawMessage `json:"content"`
+				} `json:"messages"`
 				Tools json.RawMessage `json:"tools"`
 			}
 			for index, body := range bodies {
 				require.NoError(t, json.Unmarshal([]byte(body), &requests[index]))
 			}
-			name := `"name":"` + tc.tool + `"`
-			require.NotContains(t, string(requests[0].Tools), name)
-			require.Contains(t, string(requests[1].Tools), name)
+			if tc.tool == "" {
+				require.Equal(t, requests[0].Tools, requests[1].Tools, "weak continuation should preserve the anchor tools")
+				require.Equal(t, requests[0].Messages[0].Content, requests[1].Messages[0].Content)
+			} else {
+				name := `"name":"` + tc.tool + `"`
+				require.NotContains(t, string(requests[0].Tools), name)
+				require.Contains(t, string(requests[1].Tools), name)
+			}
 			require.Equal(t, requests[1].Tools, requests[2].Tools)
+			require.Equal(t, requests[1].Messages[0].Content, requests[2].Messages[0].Content)
 		})
 	}
 }

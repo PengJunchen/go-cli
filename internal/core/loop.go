@@ -915,7 +915,7 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 						windowInputs, windowAnchor = toolWindowUserInputs(submission.History)
 						windowInputsReady = true
 					}
-					windowQuery = tools.ToolSearchWindowQuery(searchCtx, searchTool, pinnedTools, windowInputs, windowAnchor, searchQuery)
+					windowQuery = tools.ToolSearchWindowQuery(searchCtx, searchTool, windowInputs, windowAnchor, searchQuery)
 					windowQueryReady = true
 				}
 				searchQuery = windowQuery

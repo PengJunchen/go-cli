@@ -261,7 +261,7 @@ func BenchmarkToolWindowQuery(b *testing.B) {
 		repeats int
 		want    string
 	}{
-		{"64-near-budget", 64, 26, anchor},
+		{"64-near-budget", 64, 26, ""},
 		{"100-short", 100, 1, current},
 		{"1000-short", 1000, 1, current},
 		{"1000-long", 1000, 200, current},
@@ -271,20 +271,21 @@ func BenchmarkToolWindowQuery(b *testing.B) {
 			message := AgentMessage{Role: "user", InputKind: InputKindUser, Content: strings.Repeat(weak, tc.repeats)}
 			messages := filledToolWindowHistory(tc.count, message)
 			messages[0].Content = anchor
+			want := tc.want
 			if tc.name == "64-near-budget" {
 				for i := 1; i < len(messages); i++ {
 					messages[i].Content += fmt.Sprintf(" %d", i)
 				}
+				want = messages[len(messages)-1].Content
 			}
-			pinned := []string{"tool_search"}
 			prior, first := toolWindowUserInputs(messages)
-			if got := tools.ToolSearchWindowQuery(ctx, ranker, pinned, prior, first, current); got != tc.want {
+			if got := tools.ToolSearchWindowQuery(ctx, ranker, prior, first, current); got != want {
 				b.Fatalf("window query = %q", got)
 			}
 			b.ReportAllocs()
 			for b.Loop() {
 				prior, first := toolWindowUserInputs(messages)
-				tools.ToolSearchWindowQuery(ctx, ranker, pinned, prior, first, current)
+				tools.ToolSearchWindowQuery(ctx, ranker, prior, first, current)
 			}
 		})
 	}
