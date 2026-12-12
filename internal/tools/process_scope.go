@@ -44,6 +44,7 @@ type managedLocalCommand struct {
 type managedLocalResult struct {
 	runErr                 error
 	readerErr              error
+	leaderJoined           bool // cmd.Wait returned, so ProcessState is safe to read
 	readersJoined          bool
 	ordinaryPipelineJoined bool // legacy leader and stdio join; never durable containment proof
 	forcedPipeClose        bool
@@ -174,6 +175,7 @@ func (m *managedLocalCommand) collect(ctx context.Context, read func(io.Reader, 
 		readerErr = errors.Join(stdoutErr, stderrErr)
 	}
 	result := managedLocalResult{
+		leaderJoined:    leaderJoined,
 		readersJoined:   joined,
 		forcedPipeClose: scopeOutcome.forcedPipeClose,
 		interrupted:     scopeOutcome.interrupted,

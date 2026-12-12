@@ -117,6 +117,13 @@ func (d *preparedToolDefinition) preparedToolCore() *preparedToolDefinition { re
 // registry view pinned to the concrete first-party ReadTool implementation.
 // It does not make the tool executable or grant dispatch authority.
 func IsPreparedStockReadDefinition(definition ToolDefinition) bool {
+	return IsPreparedStockToolDefinition(definition, "read")
+}
+
+// IsPreparedStockToolDefinition reports whether a protected definition for one
+// of the core coding or process tools has its builtin registration and executor.
+// A positive result does not grant dispatch authority.
+func IsPreparedStockToolDefinition(definition ToolDefinition, name string) bool {
 	view, ok := definition.(interface {
 		preparedToolCore() *preparedToolDefinition
 	})
@@ -126,11 +133,23 @@ func IsPreparedStockReadDefinition(definition ToolDefinition) bool {
 	core := view.preparedToolCore()
 	if core == nil || core.registry == nil || core.pin.registryGeneration == 0 ||
 		core.pin.identity.RegistrationSource() != RegistrationSourceBuiltin ||
-		core.pin.identity.ToolName() != "read" {
+		core.pin.identity.ToolName() != name {
 		return false
 	}
-	_, stock := core.def.(*ReadTool)
-	return stock
+	switch core.def.(type) {
+	case *ReadTool:
+		return name == "read"
+	case *EditFileTool:
+		return name == "edit"
+	case *GrepTool:
+		return name == "grep"
+	case *BashTool, *StreamingBashToolImpl:
+		return name == "bash"
+	case *ProcessSessionTool:
+		return name == ProcessSessionToolName
+	default:
+		return false
+	}
 }
 
 func (d *preparedToolDefinition) Execute(ctx context.Context, call ToolCall) (*ToolResult, error) {

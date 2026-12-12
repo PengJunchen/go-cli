@@ -768,13 +768,15 @@ func stripYAMLComment(s string) string {
 	return s
 }
 
-// parseScalar coerces a YAML scalar to a native Go value: quoted strings stay
-// strings, and unquoted true/false/null, integers and floats are converted.
+// parseScalar decodes inline scalar values and empty flow lists.
 func parseScalar(s string) any {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 {
 		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
 			return s[1 : len(s)-1]
+		}
+		if s[0] == '[' && s[len(s)-1] == ']' && strings.TrimSpace(s[1:len(s)-1]) == "" {
+			return []any{}
 		}
 	}
 	switch s {

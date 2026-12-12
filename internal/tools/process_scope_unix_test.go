@@ -19,6 +19,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/pengjunchen/go-cli/internal/verify"
 )
 
 var sshpassEscapedChildMarker = flag.String("r1-sshpass-escaped-child-marker", "", "test helper marker path")
@@ -221,6 +223,78 @@ func TestManagedLocalCommandClosesReadDescriptorsAfterEOF(t *testing.T) {
 	_, stderrErr := managed.stderr.Stat()
 	assert.ErrorIs(t, stdoutErr, os.ErrClosed)
 	assert.ErrorIs(t, stderrErr, os.ErrClosed)
+}
+
+type blockedCommandWriter struct {
+	started chan<- struct{}
+	release <-chan struct{}
+}
+
+func (w blockedCommandWriter) Write(p []byte) (int, error) {
+	select {
+	case w.started <- struct{}{}:
+	default:
+	}
+	<-w.release
+	return len(p), nil
+}
+
+func TestProcessSessionDoesNotPublishExitCodeBeforeWaitJoins(t *testing.T) {
+	defer verify.AssertNoGoroutineLeak(t)()
+	manager := newTestProcessSessionManager(t.Context(), t, 1024)
+	cmd := exec.Command("/bin/sh", "-c", "printf x; exit 7")
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	// A non-file stdout makes Cmd.Wait join os/exec's copy worker. Keep
+	// that worker blocked until the session collector returns.
+	cmd.Stdout = blockedCommandWriter{started: started, release: release}
+	scope, err := newLocalProcessScope(cmd)
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	scope.started(cmd)
+	collectorStarted := false
+	defer func() {
+		close(release)
+		if !collectorStarted {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("command did not reach the output barrier")
+	}
+
+	stdout, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	defer stdout.Close()
+	stderr, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	defer stderr.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	managed := &managedLocalCommand{cmd: cmd, scope: scope, stdout: stdout, stderr: stderr, cancel: cancel}
+	session := &managedProcessSession{
+		ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		status: ProcessSessionRunning, output: newProcessSessionBuffer(1024),
+		leaseClosureAttempted: make(chan struct{}),
+	}
+	ready := make(chan struct{})
+	close(ready)
+	collected := make(chan struct{})
+	manager.wg.Add(1)
+	collectorStarted = true
+	go func() {
+		manager.collectSession(session, managed, cmd, ready)
+		close(collected)
+	}()
+	select {
+	case <-collected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session collector did not return with Cmd.Wait blocked")
+	}
+	require.ErrorIs(t, session.completionErr(), errProcessCleanupUnconfirmed)
+	require.Nil(t, session.snapshot().ExitCode)
 }
 
 func TestManagedLocalCommandTracksDelayedReaderJoin(t *testing.T) {

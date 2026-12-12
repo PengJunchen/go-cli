@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "project_id": "already-visible-tool-example",
+  "profile": "edge",
+  "development": [
+    {
+      "id": "dev-read-01",
+      "prompt": "Read the project guidance and summarize its purpose.",
+      "required_tools": ["read"]
+    },
+    {
+      "id": "dev-read-02",
+      "prompt": "Inspect the repository instructions without changing files.",
+      "required_tools": ["read"]
+    },
+    {
+      "id": "dev-read-03",
+      "prompt": "Review the local contributor guide and extract the test command.",
+      "required_tools": ["read"]
+    }
+  ],
+  "holdout": [
+    {
+      "id": "hold-read-01",
+      "prompt": "Read the documented build instructions and report the relevant target.",
+      "required_tools": ["read"]
+    },
+    {
+      "id": "hold-read-02",
+      "prompt": "Inspect the project overview and state its main language.",
+      "required_tools": ["read"]
+    },
+    {
+      "id": "hold-read-03",
+      "prompt": "Review the local development notes; do not edit anything.",
+      "required_tools": ["read"]
+    }
+  ]
+}

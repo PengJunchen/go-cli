@@ -659,4 +659,16 @@ type RuntimeConfig struct {
 	MaxSkills      int    `json:"max_skills"`
 	MaxPromptBytes int    `json:"max_prompt_bytes"`
 	MaxMCPServers  int    `json:"max_mcp_servers"`
+	// StableToolPrefix keeps a fixed tool declaration set and discovers other
+	// schemas through tool_search. A nil value selects legacy disclosure.
+	StableToolPrefix *bool `json:"stable_tool_prefix,omitempty"`
+	// AdaptiveThinking chooses reasoning from task and run evidence when no fixed level is set.
+	AdaptiveThinking *bool `json:"adaptive_thinking,omitempty"`
+	// PreferredTools assigns available disclosure slots to exact tool names.
+	// A non-nil empty list clears preferences from lower-priority configuration.
+	PreferredTools []string `json:"preferred_tools"`
+	// HistoryResultProjection enables bounded run-scoped reads of projected tool results.
+	HistoryResultProjection *bool `json:"history_result_projection,omitempty"`
+	// IncrementalFileContext sends short notices and diffs for repeated reads in a run.
+	IncrementalFileContext *bool `json:"incremental_file_context,omitempty"`
 }

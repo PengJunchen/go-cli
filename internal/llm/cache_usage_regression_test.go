@@ -190,6 +190,17 @@ func TestOpenAIDetailedUsageWire(t *testing.T) {
 		{"over-total", `,"prompt_tokens_details":{"cached_tokens":101},"completion_tokens_details":{"reasoning_tokens":21}`, nil, nil, false, false},
 		{"wrong-types", `,"prompt_tokens_details":{"cached_tokens":"bad"},"completion_tokens_details":[]`, nil, nil, false, false},
 		{"partial", `,"prompt_tokens_details":{"cached_tokens":60},"completion_tokens_details":{}`, float64(60), nil, true, false},
+		{"flat-hit", `,"prompt_cache_hit_tokens":75`, float64(75), nil, true, false},
+		{"flat-both", `,"prompt_cache_hit_tokens":75,"prompt_cache_miss_tokens":25`, float64(75), nil, true, false},
+		{"flat-zero", `,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":100`, nil, nil, true, false},
+		{"flat-miss-only", `,"prompt_cache_miss_tokens":25`, nil, nil, false, false},
+		{"equal-aliases", `,"prompt_tokens_details":{"cached_tokens":75},"prompt_cache_hit_tokens":75,"prompt_cache_miss_tokens":25`, float64(75), nil, true, false},
+		{"conflicting-aliases", `,"prompt_tokens_details":{"cached_tokens":75},"prompt_cache_hit_tokens":25`, nil, nil, false, false},
+		{"invalid-flat", `,"prompt_cache_hit_tokens":"bad","prompt_cache_miss_tokens":100`, nil, nil, false, false},
+		{"invalid-flat-miss", `,"prompt_cache_hit_tokens":75,"prompt_cache_miss_tokens":26`, nil, nil, false, false},
+		{"invalid-flat-miss-type", `,"prompt_cache_hit_tokens":75,"prompt_cache_miss_tokens":1.25`, nil, nil, false, false},
+		{"null-flat-fields", `,"prompt_tokens_details":{"cached_tokens":75},"prompt_cache_hit_tokens":null,"prompt_cache_miss_tokens":null`, float64(75), nil, true, false},
+		{"invalid-nested-with-flat", `,"prompt_tokens_details":{"cached_tokens":-1},"prompt_cache_hit_tokens":75`, nil, nil, false, false},
 	}
 	for _, test := range cases {
 		for _, provider := range []string{"compatible", "native"} {

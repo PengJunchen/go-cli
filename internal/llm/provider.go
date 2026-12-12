@@ -730,6 +730,8 @@ type openAIUsage struct {
 	CompletionTokens        *int            `json:"completion_tokens,omitempty"`
 	TotalTokens             *int            `json:"total_tokens,omitempty"`
 	PromptTokensDetails     json.RawMessage `json:"prompt_tokens_details,omitempty"`
+	PromptCacheHitTokens    json.RawMessage `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptCacheMissTokens   json.RawMessage `json:"prompt_cache_miss_tokens,omitempty"`
 	CompletionTokensDetails json.RawMessage `json:"completion_tokens_details,omitempty"`
 }
 
@@ -748,9 +750,31 @@ func (u *openAIUsage) toUsage() *Usage {
 	if usage.InputTokens >= 0 && usage.OutputTokens >= 0 {
 		usage.PrimaryCoverage = UsageCoverageComplete
 	}
-	usage.CacheReadInputTokens, usage.CacheReadInputTokensReported = openAIUsageDetail(u.PromptTokensDetails, "cached_tokens", usage.InputTokens)
+	usage.CacheReadInputTokens, usage.CacheReadInputTokensReported = u.cacheReadInputTokens(usage.InputTokens)
 	usage.ReasoningOutputTokens, usage.ReasoningOutputTokensReported = openAIUsageDetail(u.CompletionTokensDetails, "reasoning_tokens", usage.OutputTokens)
 	return usage
+}
+
+func (u *openAIUsage) cacheReadInputTokens(total int) (int, bool) {
+	var details struct {
+		CachedTokens json.RawMessage `json:"cached_tokens"`
+	}
+	if len(u.PromptTokensDetails) > 0 && json.Unmarshal(u.PromptTokensDetails, &details) != nil {
+		return 0, false
+	}
+	cached, reported, valid := openAIUsageCount(details.CachedTokens, total)
+	hit, hitReported, hitValid := openAIUsageCount(u.PromptCacheHitTokens, total)
+	miss, missReported, missValid := openAIUsageCount(u.PromptCacheMissTokens, total)
+	if !valid || !hitValid || !missValid || (reported && hitReported && cached != hit) {
+		return 0, false
+	}
+	if hitReported {
+		cached, reported = hit, true
+	}
+	if !reported || (missReported && cached != total-miss) {
+		return 0, false
+	}
+	return cached, true
 }
 
 func openAIUsageDetail(raw json.RawMessage, field string, total int) (int, bool) {
@@ -758,15 +782,19 @@ func openAIUsageDetail(raw json.RawMessage, field string, total int) (int, bool)
 	if json.Unmarshal(raw, &details) != nil || details == nil {
 		return 0, false
 	}
-	value, ok := details[field]
-	if !ok || string(value) == "null" {
-		return 0, false
+	count, reported, _ := openAIUsageCount(details[field], total)
+	return count, reported
+}
+
+func openAIUsageCount(value json.RawMessage, total int) (int, bool, bool) {
+	if len(value) == 0 || string(value) == "null" {
+		return 0, false, true
 	}
 	var count int
 	if json.Unmarshal(value, &count) != nil || count < 0 || count > total {
-		return 0, false
+		return 0, false, false
 	}
-	return count, true
+	return count, true, true
 }
 
 // openAIToolCall is an assistant tool invocation request. In streaming

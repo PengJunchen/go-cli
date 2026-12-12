@@ -147,6 +147,7 @@ func newLoopDetectorRunContext(parent context.Context, cfg production.LoopDetect
 	runCtx, cancel := context.WithCancelCause(parent)
 	state := newLoopDetectorRunState(cfg, cancel)
 	runCtx = context.WithValue(runCtx, loopDetectorRunContextKey{}, state)
+	runCtx = core.WithProcessSessionQuietWaitRepeat(runCtx, state.disposition != production.DispositionTerminate)
 	return runCtx, cancel, state
 }
 

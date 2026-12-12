@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -82,6 +83,8 @@ func (d *dynamicRuntime) AcquireRun(ctx context.Context) (context.Context, core.
 	ctx = core.WithRunContextToolInterceptor(ctx, plan.interceptor)
 	ctx = core.WithRunPostToolActions(ctx, plan.postToolActions)
 	ctx = core.WithRunToolRegistry(ctx, plan.registry)
+	ctx = core.WithRunPreferredTools(ctx, plan.resources.PreferredTools)
+	ctx = core.WithRunStableToolPrefix(ctx, stableToolPrefixEnabled(plan.resources))
 	guard := &runtimeCapabilityGuard{lease: lease, bindings: plan.bindings, plan: plan}
 	if fence, err := tools.DispatchFenceFromRegistry(plan.registry); err == nil {
 		guard.policyFence = fence
@@ -107,6 +110,9 @@ func (s *assembleState) assembleDynamicRuntime() error {
 	s.dynamicRuntime = d
 	if s.progressiveMCP != nil {
 		s.progressiveMCP.validateCandidate = d.validateMCPDefinitions
+		if stableToolPrefixEnabled(s.rc.Runtime) {
+			s.progressiveMCP.catalogRegistry = s.tr
+		}
 	}
 	s.cleanupList = append(s.cleanupList, d.manager.Close)
 	return nil
@@ -114,6 +120,17 @@ func (s *assembleState) assembleDynamicRuntime() error {
 
 func dynamicRuntimeEnabled(cfg *config.Config) bool {
 	return cfg != nil && (cfg.Runtime.Dynamic || cfg.Runtime.Profile == "edge" || cfg.Skill.Progressive || cfg.MCP.Loading == "lazy")
+}
+
+func stableToolPrefixEnabled(cfg config.RuntimeConfig) bool {
+	return cfg.StableToolPrefix != nil && *cfg.StableToolPrefix
+}
+
+func runtimePromptToolDefinitions(cfg config.RuntimeConfig, definitions []tools.ToolDefinition) []tools.ToolDefinition {
+	if stableToolPrefixEnabled(cfg) {
+		return core.StableToolPrefixDefinitions(definitions)
+	}
+	return definitions
 }
 
 type runtimePreparation struct {
@@ -175,6 +192,18 @@ func (d *dynamicRuntime) prepare(ctx context.Context, catalog *skill.Catalog, bi
 		return capability.Snapshot{}, nil, err
 	}
 	sources = append(sources, capability.Source{ID: "config-hooks", Kind: "hook-plan", Content: hookBytes})
+	resources := d.state.rc.Runtime
+	resources.PreferredTools = slices.Clone(resources.PreferredTools)
+	if len(resources.PreferredTools) > 0 {
+		data, err := json.Marshal(resources.PreferredTools)
+		if err != nil {
+			return capability.Snapshot{}, nil, err
+		}
+		sources = append(sources, capability.Source{ID: "preferred-tools", Kind: "tool-disclosure", Content: data})
+	}
+	if stableToolPrefixEnabled(resources) {
+		sources = append(sources, capability.Source{ID: "stable-tool-prefix", Kind: "tool-disclosure", Content: []byte("true")})
+	}
 	options := d.state.runtimePromptOptions
 	options.Skills = infos
 	definitions := input.definitions
@@ -184,7 +213,7 @@ func (d *dynamicRuntime) prepare(ctx context.Context, catalog *skill.Catalog, bi
 			return capability.Snapshot{}, nil, err
 		}
 	}
-	options.Tools = definitions
+	options.Tools = runtimePromptToolDefinitions(resources, definitions)
 	compiler := d.state.promptBuilder
 	if bounded, ok := compiler.(*runtimePromptBuilder); ok {
 		compiler = bounded.inner
@@ -193,7 +222,7 @@ func (d *dynamicRuntime) prepare(ctx context.Context, catalog *skill.Catalog, bi
 	if err != nil {
 		return capability.Snapshot{}, nil, err
 	}
-	if d.state.extensionManager != nil {
+	if !d.state.ac.managedChild && d.state.extensionManager != nil {
 		for _, item := range d.state.extensionManager.Prompts() {
 			sources = append(sources, capability.Source{ID: "extension-prompt/" + item.Owner + "/" + item.Name, Kind: "prompt", Content: []byte(item.Text)})
 		}
@@ -249,7 +278,7 @@ func (d *dynamicRuntime) prepare(ctx context.Context, catalog *skill.Catalog, bi
 	if d.state.hookMgr != nil {
 		postActions = d.state.hookMgr.PreparedPostToolActions
 	}
-	plan := &runtimePlan{postToolActions: postActions, bindings: bindings, catalog: catalog, binding: binding, registry: d.state.tr, hooks: d.state.hookChain, skills: infos, promptOptions: options, interceptor: interceptor, promptBudget: d.state.rc.Runtime.MaxPromptBytes, promptCompiler: compiler, resources: d.state.rc.Runtime}
+	plan := &runtimePlan{postToolActions: postActions, bindings: bindings, catalog: catalog, binding: binding, registry: d.state.tr, hooks: d.state.hookChain, skills: infos, promptOptions: options, interceptor: interceptor, promptBudget: d.state.rc.Runtime.MaxPromptBytes, promptCompiler: compiler, resources: resources}
 	return snapshot, plan, nil
 }
 
@@ -341,7 +370,7 @@ func (d *dynamicRuntime) Reload(ctx context.Context) error {
 	options := d.state.runtimePromptOptions
 	options.CustomPrompt = fresh.Agent.SystemPrompt
 	options.AppendPrompt = fresh.Agent.AppendSystemPrompt
-	if d.state.extensionManager != nil {
+	if !d.state.ac.managedChild && d.state.extensionManager != nil {
 		for _, prompt := range d.state.extensionManager.Prompts() {
 			options.AppendPrompt += "\n" + prompt.Text
 		}
@@ -678,6 +707,13 @@ func WithRuntimeConfigLoader(ctx context.Context, loader func(context.Context) (
 }
 
 func coldConfigurationChanged(before, after *config.Config) bool {
+	enabled := func(value *bool) bool { return value != nil && *value }
+	if stableToolPrefixEnabled(before.Runtime) != stableToolPrefixEnabled(after.Runtime) ||
+		enabled(before.Runtime.AdaptiveThinking) != enabled(after.Runtime.AdaptiveThinking) ||
+		enabled(before.Runtime.HistoryResultProjection) != enabled(after.Runtime.HistoryResultProjection) ||
+		enabled(before.Runtime.IncrementalFileContext) != enabled(after.Runtime.IncrementalFileContext) {
+		return true
+	}
 	if before.Skill.Progressive != after.Skill.Progressive || before.MCP.Loading != after.MCP.Loading || before.Runtime.Dynamic != after.Runtime.Dynamic || before.Runtime.Profile != after.Runtime.Profile || before.Runtime.MaxMCPServers != after.Runtime.MaxMCPServers {
 		return true
 	}
@@ -777,7 +813,7 @@ func (g *runtimeCapabilityGuard) checkBudget(ctx context.Context) error {
 		return err
 	}
 	options := g.plan.promptOptions
-	options.Tools = definitions
+	options.Tools = runtimePromptToolDefinitions(g.plan.resources, definitions)
 	_, g.budgetError = validateRuntimeRequestBudget(ctx, g.plan.promptCompiler, options, g.plan.promptBudget)
 	g.budgetChecked = true
 	g.budgetVersion = version
@@ -819,7 +855,7 @@ func (d *dynamicRuntime) validateMCPDefinitions(ctx context.Context, definitions
 		plan = lease.Value()
 	}
 	options := plan.promptOptions
-	options.Tools = definitions
+	options.Tools = runtimePromptToolDefinitions(plan.resources, definitions)
 	_, err := validateRuntimeRequestBudget(ctx, plan.promptCompiler, options, plan.promptBudget)
 	return err
 }

@@ -3,6 +3,8 @@ package compaction
 import (
 	"errors"
 	"fmt"
+
+	"github.com/pengjunchen/go-cli/internal/llm"
 )
 
 var errMalformedToolGroup = errors.New("compaction: malformed tool-call group")
@@ -24,83 +26,155 @@ func NormalizeToolCallGroups(items []TurnItem) ([]TurnItem, error) {
 	return normalized, nil
 }
 
+// VisitProviderToolGroups validates the closure of tool exchanges and visits
+// each completed group by its half-open message range, without copying message
+// payloads. A caller must discard its staged work if validation fails.
+func VisitProviderToolGroups(messages []llm.Message, visit func(start, end int)) error {
+	for i := 0; i < len(messages); {
+		message := messages[i]
+		if message.Role == llm.RoleTool {
+			return malformedToolGroup(i, "receipt has no open assistant call group")
+		}
+		if message.Role != llm.RoleAssistant || len(message.ToolCalls) == 0 {
+			i++
+			continue
+		}
+		err := validateToolReceipts(message.ToolCalls, i, func(index int) toolGroupReceipt {
+			if index >= len(messages) {
+				return toolGroupReceipt{}
+			}
+			message := messages[index]
+			return toolGroupReceipt{isTool: message.Role == llm.RoleTool, id: message.ToolCallID, name: message.Name}
+		}, nil)
+		if err != nil {
+			return err
+		}
+		end := i + 1 + len(message.ToolCalls)
+		visit(i, end)
+		i = end
+	}
+	return nil
+}
+
 // groupTurnItems validates tool-call closure in the current assistant-message
 // scope and returns a copy with uniquely inferable receipt names filled in.
 // ToolCallIDs are intentionally not tracked across closed groups.
 func groupTurnItems(items []TurnItem) ([]TurnItem, []itemGroup, error) {
 	normalized := append([]TurnItem(nil), items...)
 	groups := make([]itemGroup, 0, len(normalized))
-	for i := range normalized {
-		if normalized[i].Role == RoleSystem && normalized[i].IsCompaction {
-			// Older persisted summaries may still carry system role metadata.
-			// They are derived context, never mandatory instructions; normalize
-			// only the defensive copy returned by this helper.
-			normalized[i].Role = RoleUser
-		}
-	}
-
 	for i := 0; i < len(normalized); {
-		item := normalized[i]
+		item := &normalized[i]
+		if item.Role == RoleSystem && item.IsCompaction {
+			// Older persisted summaries are derived context, never mandatory instructions.
+			item.Role = RoleUser
+		}
 		if item.Role == RoleTool {
 			return nil, nil, malformedToolGroup(i, "receipt has no open assistant call group")
 		}
 
 		if item.Role != RoleAssistant || len(item.ToolCalls) == 0 {
-			groups = append(groups, itemGroup{
-				start:  i,
-				end:    i + 1,
-				system: item.Role == RoleSystem && !item.IsCompaction,
-			})
+			groups = append(groups, itemGroup{start: i, end: i + 1, system: item.Role == RoleSystem && !item.IsCompaction})
 			i++
 			continue
 		}
 
-		callNames := make(map[string]string, len(item.ToolCalls))
-		for _, call := range item.ToolCalls {
-			if call.ID == "" {
-				return nil, nil, malformedToolGroup(i, "assistant call has an empty ID")
+		err := validateToolReceipts(item.ToolCalls, i, func(index int) toolGroupReceipt {
+			if index >= len(normalized) {
+				return toolGroupReceipt{}
 			}
-			if _, exists := callNames[call.ID]; exists {
-				return nil, nil, malformedToolGroup(i, "assistant call group repeats an ID")
-			}
-			if call.Name == "" {
-				return nil, nil, malformedToolGroup(i, "assistant call has an empty tool name")
-			}
-			callNames[call.ID] = call.Name
+			receipt := normalized[index]
+			return toolGroupReceipt{isTool: receipt.Role == RoleTool, id: receipt.ToolCallID, name: receipt.ToolName}
+		}, func(index int, name string) {
+			normalized[index].ToolName = name
+		})
+		if err != nil {
+			return nil, nil, err
 		}
-
-		seenReceipts := make(map[string]struct{}, len(callNames))
-		end := i + 1
-		for len(seenReceipts) < len(callNames) {
-			if end >= len(normalized) || normalized[end].Role != RoleTool {
-				return nil, nil, malformedToolGroup(i, "assistant call group is missing a terminal receipt")
-			}
-
-			receipt := &normalized[end]
-			if receipt.ToolCallID == "" {
-				return nil, nil, malformedToolGroup(end, "receipt has an empty ToolCallID")
-			}
-			callName, exists := callNames[receipt.ToolCallID]
-			if !exists {
-				return nil, nil, malformedToolGroup(end, "receipt ID does not belong to the current assistant group")
-			}
-			if _, duplicate := seenReceipts[receipt.ToolCallID]; duplicate {
-				return nil, nil, malformedToolGroup(end, "assistant call group has duplicate receipts")
-			}
-			if receipt.ToolName == "" {
-				receipt.ToolName = callName
-			} else if receipt.ToolName != callName {
-				return nil, nil, malformedToolGroup(end, "receipt tool name conflicts with its assistant call")
-			}
-			seenReceipts[receipt.ToolCallID] = struct{}{}
-			end++
-		}
-
+		end := i + 1 + len(item.ToolCalls)
 		groups = append(groups, itemGroup{start: i, end: end})
 		i = end
 	}
 
 	return normalized, groups, nil
+}
+
+type toolGroupReceipt struct {
+	id, name string
+	isTool   bool
+}
+
+func validateToolReceipts(calls []llm.ToolCall, start int, receiptAt func(int) toolGroupReceipt, fillName func(int, string)) error {
+	if len(calls) == 1 {
+		call := calls[0]
+		if call.ID == "" {
+			return malformedToolGroup(start, "assistant call has an empty ID")
+		}
+		if call.Name == "" {
+			return malformedToolGroup(start, "assistant call has an empty tool name")
+		}
+		index := start + 1
+		receipt := receiptAt(index)
+		if err := validateToolReceipt(receipt, start, index); err != nil {
+			return err
+		}
+		if receipt.id != call.ID {
+			return malformedToolGroup(index, "receipt ID does not belong to the current assistant group")
+		}
+		return validateToolReceiptName(receipt, call.Name, index, fillName)
+	}
+	callNames := make(map[string]string, len(calls))
+	for _, call := range calls {
+		if call.ID == "" {
+			return malformedToolGroup(start, "assistant call has an empty ID")
+		}
+		if _, exists := callNames[call.ID]; exists {
+			return malformedToolGroup(start, "assistant call group repeats an ID")
+		}
+		if call.Name == "" {
+			return malformedToolGroup(start, "assistant call has an empty tool name")
+		}
+		callNames[call.ID] = call.Name
+	}
+
+	for index := start + 1; index <= start+len(calls); index++ {
+		receipt := receiptAt(index)
+		if err := validateToolReceipt(receipt, start, index); err != nil {
+			return err
+		}
+		callName, exists := callNames[receipt.id]
+		if !exists {
+			return malformedToolGroup(index, "receipt ID does not belong to the current assistant group")
+		}
+		if callName == "" {
+			return malformedToolGroup(index, "assistant call group has duplicate receipts")
+		}
+		if err := validateToolReceiptName(receipt, callName, index, fillName); err != nil {
+			return err
+		}
+		callNames[receipt.id] = ""
+	}
+	return nil
+}
+
+func validateToolReceipt(receipt toolGroupReceipt, start, index int) error {
+	if !receipt.isTool {
+		return malformedToolGroup(start, "assistant call group is missing a terminal receipt")
+	}
+	if receipt.id == "" {
+		return malformedToolGroup(index, "receipt has an empty ToolCallID")
+	}
+	return nil
+}
+
+func validateToolReceiptName(receipt toolGroupReceipt, callName string, index int, fillName func(int, string)) error {
+	if receipt.name == "" {
+		if fillName != nil {
+			fillName(index, callName)
+		}
+	} else if receipt.name != callName {
+		return malformedToolGroup(index, "receipt tool name conflicts with its assistant call")
+	}
+	return nil
 }
 
 func malformedToolGroup(itemIndex int, reason string) error {

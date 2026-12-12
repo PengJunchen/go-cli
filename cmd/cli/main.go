@@ -55,7 +55,11 @@ func newPersistentTrustManager() (approval.TrustManager, error) {
 
 func runWithTrustManager(argv []string, stdout, stderr io.Writer, manager approval.TrustManager) int {
 	return runWithContextLoader(argv, stdout, stderr, func(ctx context.Context) (*config.Config, error) {
-		return config.LoadTrustedWithManager(ctx, manager)
+		cfg, err := config.LoadTrustedWithManager(ctx, manager)
+		if err != nil {
+			return nil, err
+		}
+		return learningOverrides(cfg, os.Getenv)
 	}, manager, defaultInvocationProducerWaitBudget)
 }
 

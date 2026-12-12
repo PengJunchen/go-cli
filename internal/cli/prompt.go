@@ -10,9 +10,11 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pengjunchen/go-cli/internal/config"
 	"github.com/pengjunchen/go-cli/internal/core"
+	"github.com/pengjunchen/go-cli/internal/llm"
 	"github.com/pengjunchen/go-cli/internal/session"
 	"github.com/pengjunchen/go-cli/internal/tools"
 	"github.com/pengjunchen/go-cli/internal/tracing"
@@ -101,6 +103,7 @@ type parsedPromptArgs struct {
 	forkFlag        string
 	resumeSession   string
 	noSandbox       bool
+	thinking        *llm.ThinkingLevel
 	remaining       []string
 }
 
@@ -109,6 +112,8 @@ func parsePromptArgs(args []string, out io.Writer) (parsedPromptArgs, error) {
 	fs.SetOutput(out)
 
 	var parsed parsedPromptArgs
+	var thinkingFlag string
+	fs.StringVar(&thinkingFlag, "thinking", "", "reasoning effort: none|minimal|low|medium|high|max")
 	fs.StringVar(&parsed.modelFlag, "model", "", "model name to use")
 	fs.StringVar(&parsed.providerFlag, "provider", "", "provider name to use")
 	fs.BoolVar(&parsed.verboseFlag, "verbose", false, "enable verbose output")
@@ -120,11 +125,20 @@ func parsePromptArgs(args []string, out io.Writer) (parsedPromptArgs, error) {
 	if err := fs.Parse(args); err != nil {
 		return parsed, newUsageError("prompt: %v", err)
 	}
+	var thinkingErr error
 	fs.Visit(func(option *flag.Flag) {
 		if option.Name == "approve" {
 			parsed.approveExplicit = true
 		}
+		if option.Name == "thinking" {
+			level, err := llm.ParseThinkingLevel(thinkingFlag)
+			thinkingErr = err
+			parsed.thinking = &level
+		}
 	})
+	if thinkingErr != nil {
+		return parsed, newUsageError("prompt: %v", thinkingErr)
+	}
 	parsed.remaining = fs.Args()
 	if len(parsed.remaining) == 0 {
 		return parsed, newUsageError("prompt: missing message argument")
@@ -215,6 +229,9 @@ func (c *promptCmd) Run(ctx context.Context, cfg Config, args []string) (runErr 
 	// interactive: model wrapping, tools, approval gates, retry/cost tracking,
 	// output guards, subagent, compaction).
 	assembleOpts := []AssembleOption{WithApproveMode(approveMode)}
+	if parsed.thinking != nil {
+		assembleOpts = append(assembleOpts, WithThinkingLevel(*parsed.thinking))
+	}
 	var durableSession *durableCLISession
 	if rc != nil && rc.Session.StorePath != "" {
 		durableSession, err = newDurableCLISession(dispatchCtx, rc.Session.StorePath, "prompt", resumeSessionID, "")
@@ -312,6 +329,11 @@ func (c *promptCmd) Run(ctx context.Context, cfg Config, args []string) (runErr 
 	out := &cancelOnWriteError{writer: c.out, cancel: cancelRun}
 	outputErr := c.consumeEvents(out, stream.Events(), outputMode)
 	result, err := stream.Result()
+	if outputErr == nil && outputMode == OutputJSON {
+		if gaps, ok := stream.(interface{ GapCount() uint64 }); ok && gaps.GapCount() > 0 {
+			outputErr = json.NewEncoder(out).Encode(core.AgentEvent{Kind: "event_gap", Timestamp: time.Now(), IsError: true})
+		}
+	}
 	if outputErr == nil {
 		outputErr = out.Err()
 	}
@@ -410,21 +432,32 @@ func (c *promptCmd) consumeEventsJSON(out io.Writer, events <-chan core.AgentEve
 	return outputErr
 }
 
-// consumeEventsStream outputs raw content tokens without formatting, suitable
-// for piping to other tools. Only incremental message tokens are emitted to
-// avoid duplicating content from non-incremental complete messages.
+// consumeEventsStream outputs raw content suitable for piping to other tools.
+// A complete message supplies content only when no fragments were streamed.
 func (c *promptCmd) consumeEventsStream(out io.Writer, events <-chan core.AgentEvent) error {
+	streaming := false
 	var outputErr error
 	for ev := range events {
+		if ev.Kind == core.EventKindAssistantGenerationStarted || ev.Kind == core.EventKindToolRouteRejected || ev.Kind == core.EventKindVerificationRejected {
+			streaming = false
+		}
 		if ev.Content == "" || ev.Kind == "done" {
 			continue
 		}
-		if !ev.Incremental && ev.Kind == "message" {
-			// Non-incremental complete message: output once with newline.
-			if _, err := fmt.Fprintln(out, ev.Content); err != nil && outputErr == nil { //nolint:errcheck
-				outputErr = err
+		if ev.Kind == "message" {
+			if ev.Incremental {
+				streaming = true
+			} else {
+				content := ev.Content
+				if streaming {
+					content = ""
+				}
+				if _, err := fmt.Fprintln(out, content); err != nil && outputErr == nil { //nolint:errcheck
+					outputErr = err
+				}
+				streaming = false
+				continue
 			}
-			continue
 		}
 		if _, err := fmt.Fprint(out, ev.Content); err != nil && outputErr == nil { //nolint:errcheck
 			outputErr = err

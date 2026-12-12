@@ -65,7 +65,6 @@ func TestImageOmissionAdmitsFullEnvelopeBeforeCommit(t *testing.T) {
 		reserve     int
 		recovery    string
 		commitErr   error
-		reason      string
 		protected   bool
 		wantError   bool
 		wantCommits int
@@ -74,7 +73,7 @@ func TestImageOmissionAdmitsFullEnvelopeBeforeCommit(t *testing.T) {
 		{name: "already fits", ceiling: 20000, reserve: 100},
 		{name: "protected floor cannot fit", ceiling: 400, reserve: 100, protected: true, wantError: true},
 		{name: "reserves exhaust budget", ceiling: 200, reserve: 100, wantError: true},
-		{name: "final envelope rejects before commit", ceiling: 1200, reserve: 100, recovery: strings.Repeat("r", 700), reason: "request still exceeds the message budget after compaction", wantError: true},
+		{name: "control reserve makes the protected floor unaffordable", ceiling: 1200, reserve: 100, recovery: strings.Repeat("r", 700), protected: true, wantError: true},
 		{name: "commit failure", ceiling: 1200, reserve: 100, commitErr: errors.New("synthetic sync failure"), wantError: true, wantCommits: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -92,11 +91,6 @@ func TestImageOmissionAdmitsFullEnvelopeBeforeCommit(t *testing.T) {
 				require.Error(t, err)
 				if tc.protected {
 					require.ErrorIs(t, err, compaction.ErrImageCompactionBlocked)
-				}
-				if tc.reason != "" {
-					var envelope *RequestEnvelopeError
-					require.ErrorAs(t, err, &envelope)
-					require.Equal(t, tc.reason, envelope.Reason)
 				}
 				require.Nil(t, plan)
 				require.Empty(t, consumer.projections)
@@ -133,6 +127,60 @@ func TestImageOmissionCanceledAdmissionDoesNotCommit(t *testing.T) {
 	cancel()
 	_, _, _, err := prepareAdmittedRequestPlan(ctx, proposal, messages, 1, preparedRequestBase{multimodalTokensPerItemReserve: 100}, consumer, nil, compaction.NewUnifiedCompactor(), durableRuneCountEstimator{}, 1200)
 	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, sink.commits)
+	require.Empty(t, consumer.projections)
+}
+
+func TestRunCommitCompactionDoesNotUseCanceledRunCleanupContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	owner := newRunOwner(ctx, nil, RunClaim{ID: "canceled-compaction-commit"}, nil)
+	sink := &omissionCommitSink{}
+	consumer := &runCommitConsumer{ctx: owner.ctx, owner: owner, sink: sink}
+	cancel()
+
+	err := consumer.commitCompaction(CompactionProjection{Summary: "would change context"})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, sink.commits)
+	require.Empty(t, consumer.projections)
+}
+
+type imageOmissionFramingCandidate struct {
+	llm.ResolvedCandidateHandle
+}
+
+func (candidate imageOmissionFramingCandidate) EstimateProtocolFraming(messages []llm.Message, options llm.GenerationOptions) (int, error) {
+	framing, err := candidate.ResolvedCandidateHandle.EstimateProtocolFraming(messages, options)
+	for _, message := range messages {
+		if message.Runtime.Source.Kind == llm.SourceRunSummary {
+			return framing + 1150, err
+		}
+	}
+	return framing, err
+}
+
+func TestImageOmissionFinalEnvelopeRejectionDoesNotCommit(t *testing.T) {
+	messages, snapshot, input := omissionEnvelopeFixture(t)
+	candidate := imageOmissionFramingCandidate{requestEnvelopeCandidate(t, llm.ModelInfo{
+		Name: "omission-framing", InputTokenLimit: 1800,
+	})}
+	proposal := llm.CandidateProposal{
+		OperationID: "omission-envelope", Candidate: candidate, Reason: llm.CandidateInitial,
+		Antecedent: llm.CandidateAntecedent{Kind: llm.AntecedentInitial},
+	}
+	owner := newRunOwner(t.Context(), nil, RunClaim{ID: "synthetic-envelope-omission"}, nil)
+	sink := &omissionCommitSink{}
+	consumer := &runCommitConsumer{
+		ctx: owner.ctx, owner: owner, sink: sink, source: snapshot, runID: "synthetic-envelope-omission", initialInput: input,
+	}
+	plan, _, _, err := prepareAdmittedRequestPlan(t.Context(), proposal, messages, 1,
+		preparedRequestBase{multimodalTokensPerItemReserve: 100}, consumer, nil,
+		compaction.NewTruncatingCompactor(), durableRuneCountEstimator{}, 1200)
+	var envelope *RequestEnvelopeError
+	require.ErrorAs(t, err, &envelope)
+	require.Equal(t, "request still exceeds the message budget after compaction", envelope.Reason,
+		"only the final provider-visible envelope includes the new framing charge")
+	require.Nil(t, plan)
 	require.Zero(t, sink.commits)
 	require.Empty(t, consumer.projections)
 }

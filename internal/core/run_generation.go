@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/pengjunchen/go-cli/internal/tools"
 )
@@ -28,6 +29,7 @@ type RunGenerationMetadata struct {
 type runGenerationMetadataKey struct{}
 type runHookChainKey struct{}
 type runToolRegistryKey struct{}
+type runPreferredToolsKey struct{}
 type runCapabilityGuardKey struct{}
 type runContextToolInterceptorKey struct{}
 type runContextToolInterceptorValue struct{ interceptor ContextToolInterceptor }
@@ -89,6 +91,18 @@ func runToolRegistry(ctx context.Context, fallback tools.ToolRegistry) tools.Too
 		if registry, ok := ctx.Value(runToolRegistryKey{}).(tools.ToolRegistry); ok {
 			return registry
 		}
+	}
+	return fallback
+}
+
+// WithRunPreferredTools pins a generation's tool disclosure preferences.
+func WithRunPreferredTools(ctx context.Context, names []string) context.Context {
+	return context.WithValue(ctx, runPreferredToolsKey{}, slices.Clone(names))
+}
+
+func runPreferredTools(ctx context.Context, fallback []string) []string {
+	if preferred, ok := ctx.Value(runPreferredToolsKey{}).([]string); ok {
+		return preferred
 	}
 	return fallback
 }

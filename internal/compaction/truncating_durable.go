@@ -11,8 +11,8 @@ import (
 // durable truncating projection may carry only this fixed body.
 const DurableTruncationMarker = "[Earlier conversation omitted to fit the context budget; no semantic summary was generated.]"
 
-func truncateDurablePrefix(items []TurnItem, groups []itemGroup, maxTokens int, estimator TokenEstimator) (CompactionResult, error) {
-	if estimateTokens(items, estimator) <= maxTokens {
+func truncateDurablePrefix(items []TurnItem, groups []itemGroup, maxTokens, tokensBefore int, estimator TokenEstimator, headroom bool) (CompactionResult, error) {
+	if tokensBefore <= maxTokens {
 		return CompactionResult{Items: items, Strategy: StrategyTruncating}, nil
 	}
 	runID := currentRunID(items)
@@ -65,7 +65,7 @@ func truncateDurablePrefix(items []TurnItem, groups []itemGroup, maxTokens int, 
 		if !prefixHasSource || !prefixAdvances || saturatingTokenAdd(saturatingTokenAdd(prefixSystemTokens, markerTokens), suffixTokens[groupIndex+1]) > maxTokens {
 			continue
 		}
-		if err := ValidateImageGroupCut(items, cut); err != nil {
+		if err := validateImageGroupCut(items, groups, cut); err != nil {
 			if errors.Is(err, ErrImageCompactionBlocked) {
 				return truncateRetainingImageExchanges(items, groups, currentIndex, runID, maxTokens, estimator)
 			}
@@ -91,16 +91,21 @@ func truncateDurablePrefix(items []TurnItem, groups []itemGroup, maxTokens int, 
 		return CompactionResult{Items: kept, Strategy: StrategyTruncating, NewProjection: &NewProjection{Summary: DurableTruncationMarker, Through: through}}, nil
 	}
 
-	return truncateWithRetainedInput(items, groups, currentIndex, runID, maxTokens, estimator, suffixTokens, markerTokens)
+	return truncateWithRetainedInput(items, groups, currentIndex, runID, maxTokens, estimator, suffixTokens, markerTokens, headroom)
 }
 
-func truncateWithRetainedInput(items []TurnItem, groups []itemGroup, currentIndex int, runID string, maxTokens int, estimator TokenEstimator, suffixTokens []int, markerTokens int) (CompactionResult, error) {
+func truncateWithRetainedInput(items []TurnItem, groups []itemGroup, currentIndex int, runID string, maxTokens int, estimator TokenEstimator, suffixTokens []int, markerTokens int, headroom bool) (CompactionResult, error) {
 	anchor := items[currentIndex]
 	if anchor.Role != RoleUser || anchor.IsCompaction || anchor.Runtime.Source.Kind != llm.SourceRunTranscript || anchor.Runtime.Source.TranscriptIndex != 0 {
 		return CompactionResult{Items: items}, fmt.Errorf("%w: truncation requires the original user input", ErrInvalidRunRequestHistory)
 	}
 	anchorTokens := estimateTokens(items[currentIndex:currentIndex+1], estimator)
-	var systemTokens int
+	softBudget, softCutLimit := maxTokens, len(items)
+	if headroom {
+		softBudget, softCutLimit = durableGrowthTarget(items, groups, suffixTokens, currentIndex, maxTokens, saturatingTokenAdd(anchorTokens, markerTokens))
+	}
+	var systemTokens, selectedCut int
+	var selectedThrough llm.SourceThrough
 	var previous llm.SourceThrough
 	for _, item := range items {
 		if item.Runtime.Source.Kind == llm.SourceRunSummary {
@@ -115,10 +120,14 @@ func truncateWithRetainedInput(items []TurnItem, groups []itemGroup, currentInde
 			systemTokens = saturatingTokenAdd(systemTokens, estimateTokens(items[group.start:group.end], estimator))
 		}
 		cut := group.end
-		if cut <= currentIndex+1 || saturatingTokenAdd(saturatingTokenAdd(saturatingTokenAdd(systemTokens, anchorTokens), markerTokens), suffixTokens[groupIndex+1]) > maxTokens {
+		retainedTokens := saturatingTokenAdd(saturatingTokenAdd(saturatingTokenAdd(systemTokens, anchorTokens), markerTokens), suffixTokens[groupIndex+1])
+		if selectedCut != 0 && cut > softCutLimit {
+			break
+		}
+		if cut <= currentIndex+1 || retainedTokens > maxTokens || (selectedCut != 0 && retainedTokens > softBudget) {
 			continue
 		}
-		if err := ValidateImageGroupCut(items, cut); err != nil {
+		if err := validateImageGroupCut(items, groups, cut); err != nil {
 			if errors.Is(err, ErrImageCompactionBlocked) {
 				return truncateRetainingImageExchanges(items, groups, currentIndex, runID, maxTokens, estimator)
 			}
@@ -131,8 +140,14 @@ func truncateWithRetainedInput(items []TurnItem, groups []itemGroup, currentInde
 		if through.TranscriptCount < 2 || through.PriorHistoryCount < previous.PriorHistoryCount || through.TranscriptCount < previous.TranscriptCount || through == previous {
 			continue
 		}
-		kept := make([]TurnItem, 0, len(items)-cut+3)
-		for _, item := range items[:cut] {
+		selectedCut, selectedThrough = cut, through
+		if retainedTokens <= softBudget || cut >= softCutLimit {
+			break
+		}
+	}
+	if selectedCut != 0 {
+		kept := make([]TurnItem, 0, len(items)-selectedCut+3)
+		for _, item := range items[:selectedCut] {
 			if item.Runtime.Source.Kind == llm.SourceEphemeral {
 				if item.Role != RoleSystem || item.IsCompaction {
 					return CompactionResult{Items: items}, fmt.Errorf("%w: truncation cannot omit ephemeral non-system input", ErrRunHistoryNotCompactionEligible)
@@ -143,10 +158,10 @@ func truncateWithRetainedInput(items []TurnItem, groups []itemGroup, currentInde
 		kept = append(kept, anchor, TurnItem{
 			Role: RoleUser, Content: DurableTruncationMarker, IsCompaction: true,
 			Runtime: llm.RuntimeMetadata{CompactionMarker: true, Source: llm.SourceRef{
-				Kind: llm.SourceRunSummary, RunID: runID, Through: through, RetainCurrentInput: true,
+				Kind: llm.SourceRunSummary, RunID: runID, Through: selectedThrough, RetainCurrentInput: true,
 			}},
 		})
-		kept = append(kept, items[cut:]...)
+		kept = append(kept, items[selectedCut:]...)
 		if err := ValidateRunRequestIntegrity(kept); err != nil {
 			return CompactionResult{Items: items}, err
 		}
@@ -154,7 +169,7 @@ func truncateWithRetainedInput(items []TurnItem, groups []itemGroup, currentInde
 			return CompactionResult{Items: items}, fmt.Errorf("%w: anchored truncation exceeds its estimated budget", ErrRequiresTruncating)
 		}
 		return CompactionResult{Items: kept, Strategy: StrategyTruncating, NewProjection: &NewProjection{
-			Summary: DurableTruncationMarker, Through: through, RetainCurrentInput: true,
+			Summary: DurableTruncationMarker, Through: selectedThrough, RetainCurrentInput: true,
 		}}, nil
 	}
 	for _, group := range groups {
@@ -165,4 +180,58 @@ func truncateWithRetainedInput(items []TurnItem, groups []itemGroup, currentInde
 		}
 	}
 	return CompactionResult{Items: items}, fmt.Errorf("%w: truncation cannot fit the omission marker, mandatory systems and protected current input within budget", ErrRequiresTruncating)
+}
+
+// durableGrowthTarget uses the three newest completed exchanges to estimate the
+// next growth interval. A modest reserve must still leave the latest user
+// input and those exchanges untouched. Rich content keeps the existing plan.
+func durableGrowthTarget(items []TurnItem, groups []itemGroup, suffixTokens []int, currentIndex, hardBudget, minimumTokens int) (int, int) {
+	const sampleGroups = 3
+	const minimumGroups = 2 * sampleGroups
+	if len(groups) < minimumGroups+2 || suffixTokens[0] == maxTokenEstimate {
+		return hardBudget, len(items)
+	}
+	protected, latestUser, exchanges, recentTokens := len(groups), len(groups), 0, 0
+	runID := items[currentIndex].Runtime.Source.RunID
+	for index := len(groups) - 1; index >= 0; index-- {
+		group := groups[index]
+		for _, item := range items[group.start:group.end] {
+			if item.Runtime.Source.Kind == llm.SourceEphemeral && !group.system {
+				return hardBudget, len(items)
+			}
+			for _, block := range item.ContentBlocks {
+				if block.Type != "text" {
+					return hardBudget, len(items)
+				}
+			}
+		}
+		groupTokens := suffixTokens[index] - suffixTokens[index+1]
+		if group.system {
+			minimumTokens = saturatingTokenAdd(minimumTokens, groupTokens)
+		}
+		first := items[group.start]
+		source := first.Runtime.Source
+		if group.start <= currentIndex || source.Kind != llm.SourceRunTranscript || source.RunID != runID {
+			continue
+		}
+		if first.Role == RoleUser && latestUser == len(groups) {
+			latestUser = index
+		}
+		if first.Role == RoleAssistant && len(first.ToolCalls) > 0 {
+			exchanges++
+			if exchanges <= sampleGroups {
+				protected = index
+				recentTokens = saturatingTokenAdd(recentTokens, groupTokens)
+			}
+		}
+	}
+	if exchanges < minimumGroups || recentTokens <= 0 || minimumTokens >= hardBudget {
+		return hardBudget, len(items)
+	}
+	protected = min(protected, latestUser)
+	reserve := min(recentTokens, hardBudget/8, (hardBudget-minimumTokens)/4)
+	if reserve < max(1, recentTokens/sampleGroups) || saturatingTokenAdd(minimumTokens, suffixTokens[protected]) > hardBudget-reserve {
+		return hardBudget, len(items)
+	}
+	return hardBudget - reserve, groups[protected].start
 }

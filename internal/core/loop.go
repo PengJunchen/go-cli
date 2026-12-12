@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +33,8 @@ var compactToolEssentialNames = []string{
 	"read", "write", "edit", "bash", "grep", "find", "ls",
 	"tool_search", "dispatch_subagent", tools.ProcessSessionToolName,
 }
+
+var ordinaryStockToolNames = []string{"read", "edit", "bash", "grep", tools.ProcessSessionToolName}
 
 const toolInterceptorCanceledOutput = "Tool call canceled by interceptor"
 
@@ -63,17 +67,21 @@ type loopConfig struct {
 	tools                          tools.ToolRegistry
 	maxIterations                  int
 	allowedToolNames               []string
+	preferredTools                 []string
+	stableToolPrefix               bool
 	modelWrapper                   ModelWrapper
 	executionMode                  ExecutionMode
 	toolInterceptors               []ToolInterceptor
 	contextToolInterceptors        []ContextToolInterceptor
 	systemPromptOverride           string
 	promptBuilder                  SystemPromptBuilder
+	projectPromptCheck             func(context.Context) error
 	promptOpts                     SystemPromptOptions
 	tracer                         *tracing.Tracer
 	steerCh                        chan string
 	followUpCh                     chan string
 	thinkingConfig                 *llm.ThinkingConfig
+	adaptiveThinking               bool
 	midTurnCompactor               *compaction.MidTurnCompact
 	compactor                      compaction.Compactor
 	estimator                      compaction.TokenEstimator
@@ -212,6 +220,11 @@ func WithThinkingConfig(cfg llm.ThinkingConfig) LoopOption {
 	}
 }
 
+// WithProjectPromptCheck checks the provenance of pinned project instructions before model calls.
+func WithProjectPromptCheck(check func(context.Context) error) LoopOption {
+	return func(c *loopConfig) { c.projectPromptCheck = check }
+}
+
 // LoopAgent is the pure ReAct (think -> act -> observe) loop. It is stateless
 // with respect to a session: given a Submission it drives a conversation with
 // the injected chat model, servicing any tool calls the model requests, and
@@ -225,17 +238,21 @@ type LoopAgent struct {
 	tools                          tools.ToolRegistry
 	maxIterations                  int
 	allowedToolNames               []string
+	preferredTools                 []string
+	stableToolPrefix               bool
 	modelWrapper                   ModelWrapper
 	executionMode                  ExecutionMode
 	toolInterceptors               []ToolInterceptor
 	contextToolInterceptors        []ContextToolInterceptor
 	systemPromptOverride           string
 	promptBuilder                  SystemPromptBuilder
+	projectPromptCheck             func(context.Context) error
 	promptOpts                     SystemPromptOptions
 	tracer                         *tracing.Tracer
 	steerCh                        chan string
 	followUpCh                     chan string
 	thinkingConfig                 *llm.ThinkingConfig
+	adaptiveThinking               bool
 	midTurnCompactor               *compaction.MidTurnCompact
 	compactor                      compaction.Compactor
 	estimator                      compaction.TokenEstimator
@@ -258,11 +275,10 @@ type LoopAgent struct {
 	pauseCh chan struct{}
 
 	// toolDefsCache caches the LLM tool definitions so they are not
-	// rebuilt on every Run call. The cache is invalidated when the tool
-	// registry version changes. When the registry does not support
-	// versioning (Version() returns 0), the cache is always considered
-	// valid after the first build.
+	// rebuilt on every Run call. Only identified, versioned catalogs share
+	// schemas between runs.
 	toolDefsCache      []llm.ToolDefinition
+	toolDefsRegistry   tools.ToolRegistry
 	toolDefsGeneration string
 	toolDefsVersion    int
 	toolDefsMu         sync.RWMutex
@@ -333,17 +349,21 @@ func NewLoopAgent(opts ...LoopOption) *LoopAgent {
 		tools:                          cfg.tools,
 		maxIterations:                  cfg.maxIterations,
 		allowedToolNames:               append([]string(nil), cfg.allowedToolNames...),
+		preferredTools:                 slices.Clone(cfg.preferredTools),
+		stableToolPrefix:               cfg.stableToolPrefix,
 		modelWrapper:                   cfg.modelWrapper,
 		executionMode:                  cfg.executionMode,
 		toolInterceptors:               append([]ToolInterceptor(nil), cfg.toolInterceptors...),
 		contextToolInterceptors:        append([]ContextToolInterceptor(nil), cfg.contextToolInterceptors...),
 		systemPromptOverride:           cfg.systemPromptOverride,
 		promptBuilder:                  cfg.promptBuilder,
+		projectPromptCheck:             cfg.projectPromptCheck,
 		promptOpts:                     cfg.promptOpts,
 		tracer:                         cfg.tracer,
 		steerCh:                        cfg.steerCh,
 		followUpCh:                     cfg.followUpCh,
 		thinkingConfig:                 cfg.thinkingConfig,
+		adaptiveThinking:               cfg.adaptiveThinking,
 		midTurnCompactor:               cfg.midTurnCompactor,
 		compactor:                      cfg.compactor,
 		estimator:                      cfg.estimator,
@@ -398,60 +418,74 @@ func (l *LoopAgent) WithCompactToolVisibility(enabled bool) *LoopAgent {
 	return l
 }
 
-// buildToolDefinitions returns the cached LLM tool definitions, rebuilding
-// them only when the tool registry version has changed. When the registry
-// does not support versioning (Version() returns 0), the cache is always
-// considered valid after the first build.
-func (l *LoopAgent) buildToolDefinitions(ctx context.Context) ([]llm.ToolDefinition, error) {
-	return l.buildToolDefinitionsFor(ctx, runToolRegistry(ctx, l.tools))
+func (l *LoopAgent) toolRegistryForRun(ctx context.Context) tools.ToolRegistry {
+	registry := runToolRegistry(ctx, l.tools)
+	if registry != nil && len(l.allowedToolNames) > 0 {
+		return newFilteredToolRegistry(registry, l.allowedToolNames)
+	}
+	return registry
 }
 
-func (l *LoopAgent) buildToolDefinitionsFor(ctx context.Context, registry tools.ToolRegistry) ([]llm.ToolDefinition, error) {
+// buildToolDefinitions returns detached LLM schemas for the current catalog.
+func (l *LoopAgent) buildToolDefinitions(ctx context.Context) ([]llm.ToolDefinition, error) {
+	registry := l.toolRegistryForRun(ctx)
 	if registry == nil {
 		return nil, nil
 	}
+	definitions, version, err := listToolCatalog(ctx, registry)
+	if err != nil {
+		return nil, err
+	}
+	return cloneLLMTools(l.buildToolDefinitionsFor(ctx, registry, version, definitions)), nil
+}
 
-	version := 0
-	if v, ok := registry.(interface{ Version() int }); ok {
-		version = v.Version()
+func (l *LoopAgent) buildToolDefinitionsFor(ctx context.Context, registry tools.ToolRegistry, version int, definitions []tools.ToolDefinition) []llm.ToolDefinition {
+	metadata, _ := RunGenerationMetadataFromContext(ctx)
+	_, hasPinnedRegistry := ctx.Value(runToolRegistryKey{}).(tools.ToolRegistry)
+	cacheRegistry := registry
+	if scoped, ok := registry.(*filteredToolRegistry); ok && len(l.allowedToolNames) > 0 {
+		// This wrapper is recreated per run, with the LoopAgent's fixed allowlist.
+		cacheRegistry = scoped.inner
+	}
+	if version <= 0 || !reflect.ValueOf(cacheRegistry).Comparable() || (hasPinnedRegistry && metadata.GenerationID == "") {
+		return defsToLLMTools(definitions)
 	}
 
 	l.toolDefsMu.RLock()
 	cached := l.toolDefsCache
-	cachedVersion := l.toolDefsVersion
-	cachedGeneration := l.toolDefsGeneration
+	hit := cached != nil && cacheRegistry == l.toolDefsRegistry && version == l.toolDefsVersion && metadata.GenerationID == l.toolDefsGeneration
 	l.toolDefsMu.RUnlock()
-
-	metadata, _ := RunGenerationMetadataFromContext(ctx)
-	_, hasPinnedRegistry := ctx.Value(runToolRegistryKey{}).(tools.ToolRegistry)
-	if cached != nil && version == cachedVersion && metadata.GenerationID == cachedGeneration && (!hasPinnedRegistry || metadata.GenerationID != "") {
-		return cached, nil
+	if hit {
+		return cached
 	}
-
-	defs, err := registry.List(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	llmTools := make([]llm.ToolDefinition, 0, len(defs))
-	for _, d := range defs {
-		td := llm.ToolDefinition{
-			Name:        d.Name(),
-			Description: d.Description(),
-		}
-		if p, ok := d.(tools.Parameterized); ok {
-			td.Parameters = p.Parameters()
-		}
-		llmTools = append(llmTools, td)
-	}
+	llmTools := defsToLLMTools(definitions)
 
 	l.toolDefsMu.Lock()
 	l.toolDefsCache = llmTools
+	l.toolDefsRegistry = cacheRegistry
 	l.toolDefsVersion = version
 	l.toolDefsGeneration = metadata.GenerationID
 	l.toolDefsMu.Unlock()
 
-	return llmTools, nil
+	return llmTools
+}
+
+// listToolCatalog pairs definitions with the version they came from. A
+// refresh overlapping enumeration must not label the old data as current.
+func listToolCatalog(ctx context.Context, registry tools.ToolRegistry) ([]tools.ToolDefinition, int, error) {
+	versioned, ok := registry.(interface{ Version() int })
+	if !ok {
+		definitions, err := registry.List(ctx)
+		return definitions, 0, err
+	}
+	for range 3 {
+		version := versioned.Version()
+		definitions, err := registry.List(ctx)
+		if err != nil || versioned.Version() == version {
+			return definitions, version, err
+		}
+	}
+	return nil, 0, errors.New("core: tool catalog changed during enumeration")
 }
 
 // SetMidTurnCompaction wires the mid-turn compaction guard post-construction.
@@ -497,11 +531,13 @@ func (l *LoopAgent) Run(ctx context.Context, submission Submission, stream ...Ev
 // owned by this invocation. Prior submission history remains model context
 // only and is never copied into Transcript.
 func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, stream ...EventStream) (runResult CanonicalRunResult, runErr error) {
+	ctx = tools.WithFileContextRun(ctx)
+	ctx = withHistoryResultRequest(ctx, nil)
 	ctx = withMaterializedArtifactAudit(ctx)
-	registry := runToolRegistry(ctx, l.tools)
-	if registry != nil && len(l.allowedToolNames) > 0 {
-		registry = newFilteredToolRegistry(registry, l.allowedToolNames)
-	}
+	ctx = tools.WithToolCatalogPins(ctx, nil)
+	registry := l.toolRegistryForRun(ctx)
+	preferredTools := runPreferredTools(ctx, l.preferredTools)
+	stablePrefix := runStableToolPrefix(ctx, l.stableToolPrefix) && (len(l.allowedToolNames) == 0 || slices.Contains(l.allowedToolNames, "tool_search"))
 	events := make([]AgentEvent, 0)
 	transcript := []TranscriptEntry{{Message: AgentMessage{
 		Role:      string(llm.RoleUser),
@@ -522,6 +558,15 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 	maxTokens := l.maxTokens
 	multimodalTokensPerItemReserve := l.multimodalTokensPerItemReserve
 	l.mu.RUnlock()
+	visibilityLimit := toolSearchThreshold
+	pinnedTools := []string{"tool_search"}
+	stockTools := ordinaryStockToolNames
+	if compactToolVisibility {
+		visibilityLimit = compactToolVisibilityLimit
+		pinnedTools = compactToolEssentialNames
+		stockTools = nil
+	}
+	disclosure := toolDisclosure{limit: visibilityLimit, pinned: pinnedTools, preferred: preferredTools, stock: stockTools}
 
 	// Inject the Tracer into the context so that all downstream
 	// SpanFromContext calls (middleware, loop internals, tools) create real
@@ -618,53 +663,49 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 	resolverBacked := len(llm.ProviderCandidatesFromModel(model)) > 0
 
 	// Build tool definitions for the model from the tool registry so the LLM
-	// knows what tools it can invoke. The raw tool definitions are cached in
-	// toolDefs for the duration of this Run so that subsequent paths (tool
-	// filtering, prompt builder, system prompt) reuse the same snapshot
-	// instead of calling List again. buildToolDefinitions has its own
-	// version-based cache and is left untouched.
+	// knows what tools it can invoke. The provider tools, search and system
+	// prompt share this run's catalog snapshot.
 	toolCatalogVersion := 0
-	toolCatalogVersioned := false
-	if versioned, ok := registry.(interface{ Version() int }); ok {
-		toolCatalogVersion = versioned.Version()
-		toolCatalogVersioned = true
-	}
+	_, toolCatalogVersioned := registry.(interface{ Version() int })
 	var toolDefs []tools.ToolDefinition
-	var toolOpts []llm.Option
 	var searchTool tools.TopToolsProvider
-	needToolFiltering := false
-	if registry != nil {
-		if defs, err := registry.List(spanCtx); err == nil {
-			toolDefs = defs
-		} else {
-			logger.Warn("core.loop.list_tools_failed", "err", err)
-		}
-
-		llmTools, listErr := l.buildToolDefinitionsFor(spanCtx, registry)
-		if listErr != nil {
-			logger.Warn("core.loop.list_tools_failed", "err", listErr)
-		} else if len(llmTools) > 0 {
-			toolOpts = append(toolOpts, llm.WithTools(llmTools))
-
-			// Dynamic tool filtering: when the tool count exceeds the
-			// threshold, score and filter to reduce context bloat.
-			if (toolSearchThreshold > 0 && len(llmTools) > toolSearchThreshold) ||
-				(compactToolVisibility && len(llmTools) > compactToolVisibilityLimit) {
-				for _, d := range toolDefs {
-					if st, ok := d.(tools.TopToolsProvider); ok {
-						searchTool = st
-						needToolFiltering = true
-						break
-					}
+	var modelToolSchemas []llm.ToolDefinition
+	var schemasByName map[string]llm.ToolDefinition
+	var stableCatalog stableToolCatalog
+	setModelSchemas := func() {
+		if !slices.Contains(disclosure.pinned, tools.HistoryResultToolName) {
+			for _, def := range toolDefs {
+				if tools.IsHistoryResultTool(def) {
+					disclosure.pinned = append(slices.Clone(disclosure.pinned), tools.HistoryResultToolName)
+					break
 				}
 			}
 		}
+		if stablePrefix {
+			stableCatalog = newStableToolCatalog(toolDefs, toolCatalogVersion)
+			modelToolSchemas = defsToLLMTools(stableCatalog.visible)
+			logger.Info("core.loop.stable_tool_prefix", "declared_tools", len(modelToolSchemas),
+				"searchable_tools", len(stableCatalog.searchable), "catalog_version", toolCatalogVersion)
+		} else {
+			modelToolSchemas = l.buildToolDefinitionsFor(spanCtx, registry, toolCatalogVersion, toolDefs)
+			searchTool = toolRankingProvider(toolDefs)
+		}
+		schemasByName = make(map[string]llm.ToolDefinition, len(modelToolSchemas))
+		for _, definition := range modelToolSchemas {
+			schemasByName[definition.Name] = definition
+		}
 	}
-
-	// Apply thinking configuration to every LLM call so the provider can
-	// enable reasoning according to the configured level.
-	if l.thinkingConfig != nil {
-		toolOpts = append(toolOpts, llm.WithThinking(*l.thinkingConfig))
+	if registry != nil {
+		if defs, version, err := listToolCatalog(spanCtx, registry); err == nil {
+			toolDefs = defs
+			toolCatalogVersion = version
+			setModelSchemas()
+		} else {
+			logger.Warn("core.loop.list_tools_failed", "err", err)
+		}
+	}
+	filterTools := func() bool {
+		return !stablePrefix && visibilityLimit > 0 && len(toolDefs) > visibilityLimit && (searchTool != nil || compactToolVisibility)
 	}
 
 	eventCoordinates := agentEventCoordinates{runID: RunIDFromContext(spanCtx)}
@@ -701,29 +742,30 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 	// the prompt dynamically from structured options. Otherwise fall back to
 	// the legacy behavior: a non-empty override (e.g. from a sub-agent config)
 	// replaces the tool-aware default entirely.
-	var sysPrompt string
-	if l.promptBuilder != nil {
-		opts := l.promptOpts
-		if registry != nil {
-			opts.Tools = toolDefs
-			if compactToolVisibility && len(toolDefs) > compactToolVisibilityLimit {
-				opts.Tools = compactToolDefinitions(toolDefs, toolDefs, nil)
+	buildSystemPrompt := func(definitions []tools.ToolDefinition) string {
+		if l.promptBuilder != nil {
+			opts := l.promptOpts
+			if registry != nil {
+				opts.Tools = definitions
 			}
+			return l.promptBuilder.Build(spanCtx, opts)
 		}
-		sysPrompt = l.promptBuilder.Build(spanCtx, opts)
-	} else {
-		sysPrompt = l.systemPromptOverride
-		if sysPrompt == "" {
-			sysPrompt = systemPromptFromDefs(toolDefs)
+		if l.systemPromptOverride != "" {
+			return l.systemPromptOverride
 		}
+		return systemPromptFromDefs(definitions)
 	}
+	var promptDefs []tools.ToolDefinition
+	promptProjected := false
 	messages = append(messages, llm.Message{
-		Role: llm.RoleSystem, Content: sysPrompt,
+		Role:    llm.RoleSystem,
 		Runtime: llm.RuntimeMetadata{Source: llm.SourceRef{Kind: llm.SourceEphemeral}},
 	})
 
 	for _, hm := range submission.History {
 		runtime := hm.Runtime
+		runtime.FileContextProjected = false
+		runtime.FileContextProtected = false
 		if consumer != nil && runtime.Source.Kind == llm.SourcePendingRunInput {
 			runtime = consumer.transcriptMetadata(0, hm.ReceiptOutcome)
 		}
@@ -751,10 +793,7 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 	}
 	if len(messages) == 0 || messages[len(messages)-1].Role != llm.RoleUser || messages[len(messages)-1].Content != submission.Content {
 		message := llm.Message{Role: llm.RoleUser, Content: submission.Content}
-		if resolverBacked {
-			// Resolver-backed requests are compacted only after the final filtered
-			// tools and the active candidate's protocol envelope are known.
-		} else if consumer != nil {
+		if consumer != nil {
 			message.Runtime = consumer.transcriptMetadata(0, "")
 		}
 		messages = append(messages, message)
@@ -780,13 +819,32 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 	}
 
 	var toolSearchPromotions toolSearchPromotionState
+	var stableDiscoveries stableToolDiscoveries
+	var stableDiscoveryRetry, stableDiscoveryFeedbackPending bool
+	var rankedToolDefs []tools.ToolDefinition
+	var windowInputs []string
+	var windowAnchor string
+	var windowInputsReady bool
+	var windowQuery string
+	var windowQueryReady bool
 	toolInputGeneration := 0
+	latestToolInput := submission.Content
+	var previousQuietWait *completedProcessSessionQuietWait
+	var quietWaitRepeats atomic.Int32
 	var previousEdit *completedEditForRecovery
 	recoveryUsed := false
 	recoveryPending := false
 	recoveryInputGeneration := 0
 	var recoveryMismatch *tools.PreparedEditMismatchEvidence
 	var recoveryRead *tools.PreparedReadEvidence
+	var historyResults *historyResultProjection
+	historyCatalogVersion := -1
+	var verification verificationEvidence
+	var adaptive adaptiveThinkingState
+	adaptiveEnabled := l.adaptiveThinking && l.thinkingConfig == nil
+	if adaptiveEnabled {
+		adaptive.level = initialThinkingLevel(submission.Content, submission.History, l.promptOpts.ManagedChild)
+	}
 	for iter := 0; l.maxIterations < 0 || iter < l.maxIterations; iter++ {
 		if err := spanCtx.Err(); err != nil {
 			span.SetStatus(tracing.SpanStatusError, err.Error())
@@ -831,6 +889,9 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 				messages[messageStart+index].Runtime = entry.Message.Runtime
 				transcript = append(transcript, entry)
 			}
+			if len(messages) > messageStart {
+				latestToolInput = lastUserQuery(messages[messageStart:])
+			}
 		}
 
 		// Drain any pending follow-up messages from the follow-up channel.
@@ -855,6 +916,9 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 				messages[messageStart+index].Runtime = entry.Message.Runtime
 				transcript = append(transcript, entry)
 			}
+			if len(messages) > messageStart {
+				latestToolInput = lastUserQuery(messages[messageStart:])
+			}
 		}
 		recoveryWindow := recoveryPending && recoveryInputGeneration == toolInputGeneration
 		if recoveryPending {
@@ -865,46 +929,99 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		// generation. Capture one catalog between requests, then derive both
 		// model schemas and prompt from that same detached definition slice.
 		if versioned, ok := registry.(interface{ Version() int }); ok && versioned.Version() != toolCatalogVersion {
-			version := versioned.Version()
-			defs, listErr := registry.List(spanCtx)
+			defs, version, listErr := listToolCatalog(spanCtx, registry)
 			if listErr != nil {
 				return CanonicalRunResult{Events: events, Transcript: transcript}, listErr
 			}
 			toolDefs = defs
-			toolOpts = buildToolOpts(defs, l.thinkingConfig)
 			toolCatalogVersion = version
-			toolCatalogVersioned = true
+			setModelSchemas()
 			toolSearchPromotions.clear()
-			searchTool, needToolFiltering = nil, false
-			if (toolSearchThreshold > 0 && len(defs) > toolSearchThreshold) ||
-				(compactToolVisibility && len(defs) > compactToolVisibilityLimit) {
-				for _, definition := range defs {
-					if search, found := definition.(tools.TopToolsProvider); found {
-						searchTool, needToolFiltering = search, true
-						break
+			promptProjected = false
+			windowQueryReady = false
+		}
+
+		// Select tools before preflight so it measures the actual system prompt.
+		// Ranking follows delivered user input and is independent of compaction.
+		visibleModelSchemas := modelToolSchemas
+		searchQuery := latestToolInput
+		if toolInputGeneration > 0 && searchQuery != submission.Content && submission.Content != "" {
+			searchQuery += "\n" + submission.Content
+		}
+		searchCtx := tools.WithToolSearchCatalog(spanCtx, toolDefs, toolCatalogVersion, toolCatalogVersioned)
+		searchCtx = tools.WithStableToolSearch(searchCtx, nil)
+		visibleToolDefs := toolDefs
+		if stablePrefix {
+			visibleToolDefs = stableCatalog.visible
+			searchCtx = tools.WithToolSearchCatalog(searchCtx, stableCatalog.searchable, toolCatalogVersion, toolCatalogVersioned)
+			if stableCatalog.search != nil && !recoveryWindow {
+				searchCtx = tools.WithStableToolSearch(searchCtx, registry)
+			}
+		}
+		filtering := filterTools()
+		if filtering {
+			if toolInputGeneration == 0 && !l.promptOpts.ManagedChild {
+				if !windowQueryReady {
+					if !windowInputsReady {
+						windowInputs, windowAnchor = toolWindowUserInputs(submission.History)
+						windowInputsReady = true
+					}
+					windowQuery = tools.ToolSearchWindowQuery(searchCtx, searchTool, windowInputs, windowAnchor, searchQuery)
+					windowQueryReady = true
+				}
+				searchQuery = windowQuery
+			}
+			changed := toolSearchPromotions.beginRun(RunIDFromContext(spanCtx), toolCatalogVersion, toolInputGeneration, searchQuery)
+			if changed || rankedToolDefs == nil {
+				rankedToolDefs = toolDefs
+				if searchTool != nil && searchQuery != "" {
+					filtered, ferr := searchTool.TopTools(searchCtx, searchQuery, visibilityLimit)
+					if ferr == nil {
+						rankedToolDefs = filtered
+					} else {
+						logger.Warn("core.loop.tool_search_failed", "err", ferr)
 					}
 				}
 			}
-			if l.promptBuilder != nil {
-				opts := l.promptOpts
-				opts.Tools = defs
-				if compactToolVisibility && len(defs) > compactToolVisibilityLimit {
-					opts.Tools = compactToolDefinitions(defs, defs, nil)
-				}
-				sysPrompt = l.promptBuilder.Build(spanCtx, opts)
-			} else if l.systemPromptOverride == "" {
-				promptDefs := defs
-				if compactToolVisibility && len(defs) > compactToolVisibilityLimit {
-					promptDefs = compactToolDefinitions(defs, defs, nil)
-				}
-				sysPrompt = systemPromptFromDefs(promptDefs)
+			visibleToolDefs = disclosure.selectDefinitions(rankedToolDefs, toolDefs, toolSearchPromotions.snapshot())
+			visibleModelSchemas = projectModelSchemas(schemasByName, visibleToolDefs)
+			logger.Info("core.loop.tool_search_filter",
+				"query_chars", len(searchQuery),
+				"filtered_tools", len(visibleToolDefs),
+				"threshold", visibilityLimit,
+			)
+		}
+		if recoveryWindow {
+			readDefinitions := recoveryReadDefinitions(toolDefs)
+			if len(readDefinitions) == 0 {
+				err := errors.New("core: exact edit mismatch recovery requires a registered stock read tool")
+				span.SetStatus(tracing.SpanStatusError, err.Error())
+				sendEvent(errEvent(err))
+				return CanonicalRunResult{Events: events, Transcript: transcript}, err
 			}
-			if len(messages) > 0 && messages[0].Role == llm.RoleSystem {
-				messages[0].Content = sysPrompt
-			}
+			visibleToolDefs = readDefinitions
+			visibleModelSchemas = projectModelSchemas(schemasByName, readDefinitions)
+		}
+		if len(messages) > 0 && messages[0].Role == llm.RoleSystem && (!promptProjected ||
+			!slices.EqualFunc(promptDefs, visibleToolDefs, func(a, b tools.ToolDefinition) bool { return a.Name() == b.Name() })) {
+			messages[0].Content = buildSystemPrompt(visibleToolDefs)
+			promptDefs = visibleToolDefs
+			promptProjected = true
 		}
 
-		if consumer != nil {
+		historyRequest := historyResultRequestForCatalog(historyResults, registry, toolCatalogVersion, visibleToolDefs)
+		if historyRequest != nil && (historyResults == nil || historyCatalogVersion != toolCatalogVersion) {
+			historyResults = newHistoryResultProjection()
+			if consumer != nil && consumer.source != nil {
+				historyResults.scope = consumer.binding.SessionID + "\x00" + consumer.source.BranchID
+			}
+			historyRequest.state = historyResults
+			historyCatalogVersion = toolCatalogVersion
+		}
+		if historyRequest != nil || resolverBacked && tools.FileContextReadsAvailable(spanCtx) {
+			// Candidate admission and the legacy projected view price the request
+			// before attempting destructive context compaction.
+		} else if consumer != nil {
 			compacted, compactedSubmissionIndex, compactErr := preflightDurableRequest(spanCtx, messages, consumer, compactor, estimator, maxTokens, currentSubmissionIndex)
 			if compactErr != nil {
 				span.SetStatus(tracing.SpanStatusError, compactErr.Error())
@@ -935,72 +1052,6 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 			}
 		}
 
-		// ---- LLM call (streaming) ----
-		// Dynamic tool filtering: when the tool count exceeds the threshold,
-		// rebuild tool options with only the tools relevant to the current
-		// query so the LLM context isn't bloated by irrelevant tool schemas.
-		iterOpts := toolOpts
-		searchQuery := lastUserQuery(messages)
-		var visibleToolDefs []tools.ToolDefinition
-		if compactToolVisibility && len(toolDefs) > compactToolVisibilityLimit {
-			toolSearchPromotions.beginRun(RunIDFromContext(spanCtx), toolCatalogVersion, toolInputGeneration, searchQuery)
-			ranked := toolDefs
-			if searchTool != nil {
-				filtered, ferr := searchTool.TopTools(spanCtx, searchQuery, compactToolVisibilityLimit)
-				if ferr == nil {
-					filtered = restrictToolSearchDefinitions(filtered, toolDefs)
-					ranked = filtered
-				} else {
-					logger.Warn("core.loop.tool_search_failed", "err", ferr)
-				}
-			}
-			visibleToolDefs = compactToolDefinitions(ranked, toolDefs, toolSearchPromotions.snapshot())
-			iterOpts = buildToolOpts(visibleToolDefs, l.thinkingConfig)
-			logger.Info("core.loop.tool_search_filter",
-				"query", searchQuery,
-				"filtered_tools", len(visibleToolDefs),
-				"threshold", compactToolVisibilityLimit,
-			)
-		} else if needToolFiltering && searchTool != nil {
-			if searchQuery != "" {
-				filtered, ferr := searchTool.TopTools(spanCtx, searchQuery, toolSearchThreshold)
-				if ferr == nil {
-					filtered = restrictToolSearchDefinitions(filtered, toolDefs)
-				}
-				if ferr == nil && len(filtered) > 0 {
-					iterOpts = buildToolOpts(filtered, l.thinkingConfig)
-					logger.Info("core.loop.tool_search_filter",
-						"query", searchQuery,
-						"filtered_tools", len(filtered),
-						"threshold", toolSearchThreshold,
-					)
-				}
-			}
-		}
-		if recoveryWindow {
-			readDefinitions := recoveryReadDefinitions(toolDefs)
-			if len(readDefinitions) == 0 {
-				err := errors.New("core: exact edit mismatch recovery requires a registered stock read tool")
-				span.SetStatus(tracing.SpanStatusError, err.Error())
-				sendEvent(errEvent(err))
-				return CanonicalRunResult{Events: events, Transcript: transcript}, err
-			}
-			visibleToolDefs = readDefinitions
-			iterOpts = buildToolOpts(readDefinitions, l.thinkingConfig)
-		}
-		if compactToolVisibility && visibleToolDefs != nil && (l.promptBuilder != nil || l.systemPromptOverride == "") {
-			if l.promptBuilder != nil {
-				opts := l.promptOpts
-				opts.Tools = visibleToolDefs
-				sysPrompt = l.promptBuilder.Build(spanCtx, opts)
-			} else {
-				sysPrompt = systemPromptFromDefs(visibleToolDefs)
-			}
-			if len(messages) > 0 && messages[0].Role == llm.RoleSystem {
-				messages[0].Content = sysPrompt
-			}
-		}
-
 		assistantIndex := uint64(len(transcript))
 		assistantOrdinal := nextAssistantOrdinal(transcript)
 		iterationCoordinates := agentEventCoordinates{runID: RunIDFromContext(spanCtx)}
@@ -1008,32 +1059,9 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 			iterationCoordinates.canonicalTranscriptIndex = &assistantIndex
 		}
 		eventCoordinates = iterationCoordinates
-		iterationCtx := withAgentEventCoordinates(spanCtx, iterationCoordinates)
+		iterationCtx := withAgentEventCoordinates(searchCtx, iterationCoordinates)
 		iterationCtx = tools.WithToolSearchPromotionObserver(iterationCtx, nil)
-		if compactToolVisibility && len(visibleToolDefs) > 0 {
-			iterationCtx = tools.WithToolSearchPromotionObserver(iterationCtx, func(event tools.ToolSearchPromotion) string {
-				if event.CallID == "" ||
-					event.Identity.RegistrationSource != tools.RegistrationSourceTrustedControl ||
-					event.Identity.ToolName != "tool_search" ||
-					event.Identity.RegistrationGeneration == 0 {
-					return ""
-				}
-				if event.Query == "" {
-					return "Use a non-empty tool_search query before promoting schemas."
-				}
-				if !toolCatalogVersioned || !event.RegistryVersioned || event.RegistryVersion != toolCatalogVersion {
-					toolSearchPromotions.clear()
-					return "The tool catalog changed; search again before using a newly found tool."
-				}
-				if current, ok := registry.(interface{ Version() int }); !ok || current.Version() != toolCatalogVersion {
-					toolSearchPromotions.clear()
-					return "The tool catalog changed; search again before using a newly found tool."
-				}
-				names := authoritativeToolSearchMatches(event.MatchedNames, toolDefs, compactToolVisibilityLimit)
-				notice := toolSearchPromotions.promote(names, visibleToolDefs, maxCompactToolPromotions)
-				return notice
-			})
-		}
+		iterationCtx = withHistoryResultRequest(iterationCtx, historyRequest)
 		if selectionSource != nil {
 			iterationCtx = llm.WithCandidateSelectionSource(iterationCtx, selectionSource)
 		}
@@ -1045,15 +1073,52 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 			}
 			iterationCtx = context.WithValue(iterationCtx, editLoopRecoveryControlKey{}, control)
 		}
+		if stableDiscoveryFeedbackPending {
+			control := llm.Message{
+				Role:    llm.RoleSystem,
+				Content: stableToolSearchFeedback,
+				Runtime: llm.RuntimeMetadata{Source: llm.SourceRef{Kind: llm.SourceEphemeral}},
+			}
+			iterationCtx = context.WithValue(iterationCtx, stableToolSearchFeedbackKey{}, control)
+			stableDiscoveryFeedbackPending = false
+		}
 		if recoveryMismatch != nil && recoveryRead != nil {
 			iterationCtx = tools.WithPreparedEditRecoveryGate(iterationCtx, recoveryMismatch, recoveryRead)
 		}
 		var resp *llm.Message
 		var err error
-		if resolverBacked {
+		waitScope := quietWaitScope(iterationCtx, toolInputGeneration, toolCatalogVersion)
+		generationCtx := iterationCtx
+		if resolverBacked && toolCatalogVersioned && !recoveryWindow && previousQuietWait != nil &&
+			slices.ContainsFunc(visibleModelSchemas, func(def llm.ToolDefinition) bool { return def.Name == tools.ProcessSessionToolName }) {
+			generationCtx = previousQuietWait.permit(iterationCtx, registry, waitScope, &quietWaitRepeats)
+		}
+		verificationStatus := verification.statusCode()
+		verificationOpen := verificationStatus == VerificationFailed || verificationStatus == VerificationUnknown
+		if verificationOpen {
+			generationCtx = context.WithValue(generationCtx, verificationControlKey{}, verification.feedback())
+		}
+		if verificationOpen || stablePrefix {
+			generationCtx = context.WithValue(generationCtx, deferredAssistantContentKey{}, true)
+		}
+		thinking := l.thinkingConfig
+		if adaptiveEnabled {
+			if toolInputGeneration > 0 {
+				adaptive.raise(classifyThinkingInput(latestToolInput, l.promptOpts.ManagedChild))
+			}
+			if verificationOpen || recoveryWindow {
+				adaptive.raise(llm.ThinkingHigh)
+			}
+			selected := llm.ThinkingConfigForLevel(adaptive.level)
+			thinking = &selected
+			logger.Debug("core.loop.adaptive_thinking", "level", selected.Level, "iteration", iter)
+		}
+		iterOpts := buildToolOpts(visibleModelSchemas, thinking)
+		previousQuietWait = nil
+		if resolverBacked || historyRequest != nil {
 			var compactedMessages []llm.Message
 			resp, compactedMessages, currentSubmissionIndex, err = l.generateWithPreparedContinuation(
-				iterationCtx, model, messages, currentSubmissionIndex, iterOpts, es, logger,
+				generationCtx, model, messages, currentSubmissionIndex, iterOpts, es, logger,
 				consumer, midTurnCompactor, compactor, estimator, maxTokens,
 				multimodalTokensPerItemReserve,
 			)
@@ -1061,7 +1126,7 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 				messages = compactedMessages
 			}
 		} else {
-			resp, err = l.generateWithContinuationAndCompaction(iterationCtx, model, messages, iterOpts, es, logger, consumer, compactor, estimator, maxTokens)
+			resp, err = l.generateWithContinuationAndCompaction(generationCtx, model, messages, iterOpts, es, logger, consumer, compactor, estimator, maxTokens)
 		}
 		if err != nil {
 			repeated := soleRepeatedResponse(err)
@@ -1101,6 +1166,39 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		if fenceErr := CheckRunGeneration(iterationCtx); fenceErr != nil {
 			return CanonicalRunResult{Events: events, Transcript: transcript}, toolOutcomeUnknownError{cause: fenceErr}
 		}
+		if verificationOpen {
+			if len(resp.ToolCalls) > 0 {
+				// Retain the authorized repair calls and their usage. Candidate
+				// text could claim completion while checks are still open.
+				resp.Content = ""
+				resp.ContentBlocks = nil
+			} else {
+				rejected := AgentEvent{Kind: EventKindVerificationRejected, Timestamp: time.Now(), Usage: resp.Usage, IsError: true, VerificationStatus: verificationStatus}
+				if cancelErr := iterationCtx.Err(); cancelErr != nil {
+					sendEvent(rejected)
+					sendEvent(errEvent(cancelErr))
+					return CanonicalRunResult{Events: events, Transcript: transcript}, cancelErr
+				}
+				moreIterations := !recoveryWindow && (l.maxIterations < 0 || iter+1 < l.maxIterations)
+				if moreIterations && (len(l.steerCh) > 0 || len(l.followUpCh) > 0) {
+					sendEvent(rejected)
+					continue
+				}
+				firstLine, partial, _ := strings.Cut(strings.TrimSpace(resp.Content), "\n")
+				explicitUnresolved := strings.TrimSpace(firstLine) == verificationUnresolved && strings.TrimSpace(partial) != ""
+				if !explicitUnresolved && !verification.repairUsed && moreIterations {
+					verification.repairUsed = true
+					logger.Info("core.loop.verification_repair", "iteration", iter)
+					sendEvent(rejected)
+					continue
+				}
+				resp.Content = "Verification remains unresolved.\n\n" + verification.status()
+				resp.ContentBlocks = nil
+				if explicitUnresolved {
+					resp.Content += "\n\n" + strings.TrimSpace(partial)
+				}
+			}
+		}
 		if err := validateCompleteToolCalls(resp.ToolCalls); err != nil {
 			span.SetStatus(tracing.SpanStatusError, err.Error())
 			sendEvent(errEvent(err))
@@ -1112,20 +1210,38 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 			sendEvent(errEvent(err))
 			return CanonicalRunResult{Events: events, Transcript: transcript}, err
 		}
-		if metadata, pinned := RunGenerationMetadataFromContext(iterationCtx); pinned && metadata.GenerationID != "" {
-			requestOptions := llm.GenerationOptions{}
-			for _, option := range iterOpts {
-				option(&requestOptions)
-			}
-			declared := make(map[string]bool, len(requestOptions.Tools))
-			for _, definition := range requestOptions.Tools {
+		if metadata, pinned := RunGenerationMetadataFromContext(iterationCtx); (stablePrefix || pinned && metadata.GenerationID != "") && len(resp.ToolCalls) > 0 {
+			declared := make(map[string]bool, len(visibleModelSchemas))
+			for _, definition := range visibleModelSchemas {
 				declared[definition.Name] = true
 			}
 			for _, call := range resp.ToolCalls {
 				if !declared[call.Name] {
-					return CanonicalRunResult{Events: events, Transcript: transcript}, fmt.Errorf("core: tool %q was not disclosed in this model request", call.Name)
+					err := fmt.Errorf("core: tool %q was not disclosed in this model request", call.Name)
+					if stablePrefix {
+						sendEvent(AgentEvent{Kind: EventKindToolRouteRejected, Timestamp: time.Now(), Usage: resp.Usage, IsError: true})
+					}
+					return CanonicalRunResult{Events: events, Transcript: transcript}, err
 				}
 			}
+		}
+		if stableCatalog.search != nil && !recoveryWindow {
+			var canonicalCalls []llm.ToolCall
+			iterationCtx, canonicalCalls, err = stableDiscoveries.route(iterationCtx, stableCatalog, registry, resp.ToolCalls)
+			if err != nil {
+				retry := errors.Is(err, errStableToolDiscoveryRequired) && !stableDiscoveryRetry && (l.maxIterations < 0 || iter+1 < l.maxIterations)
+				logger.Warn("core.loop.tool_route_rejected", "iteration", iter, "retry", retry, "err", err)
+				sendEvent(AgentEvent{Kind: EventKindToolRouteRejected, Timestamp: time.Now(), Usage: resp.Usage, IsError: true})
+				if retry {
+					stableDiscoveryRetry = true
+					stableDiscoveryFeedbackPending = true
+					continue
+				}
+				span.SetStatus(tracing.SpanStatusError, err.Error())
+				sendEvent(errEvent(err))
+				return CanonicalRunResult{Events: events, Transcript: transcript}, err
+			}
+			resp.ToolCalls = canonicalCalls
 		}
 		if len(resp.ToolCalls) > 0 && iterationCoordinates.runID != "" {
 			iterationCoordinates.assistantTranscriptOrdinal = &assistantOrdinal
@@ -1158,8 +1274,11 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		// call responses (empty content but non-empty ToolCalls) must also
 		// emit a message event so they enter history and subsequent turns
 		// retain tool call context.
-		if resp.Content != "" || len(resp.ToolCalls) > 0 {
-			sendEvent(AgentEvent{Kind: "message", Content: resp.Content, Timestamp: time.Now(), Usage: resp.Usage, ToolCalls: resp.ToolCalls})
+		if len(resp.ToolCalls) > 0 {
+			verificationStatus = ""
+		}
+		if resp.Content != "" || len(resp.ToolCalls) > 0 || verificationStatus != "" {
+			sendEvent(AgentEvent{Kind: "message", Content: resp.Content, Timestamp: time.Now(), Usage: resp.Usage, ToolCalls: resp.ToolCalls, VerificationStatus: verificationStatus})
 		}
 
 		if len(resp.ToolCalls) == 0 {
@@ -1172,7 +1291,19 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 				break
 			}
 		}
+		var mergeSearchBatch func()
+		if filtering && !recoveryWindow {
+			iterationCtx, mergeSearchBatch = toolSearchPromotions.observeSearchBatch(
+				iterationCtx, resp.ToolCalls, registry, toolCatalogVersion, toolDefs, visibleToolDefs, disclosure,
+			)
+		}
+		if stableCatalog.search != nil && !recoveryWindow {
+			iterationCtx = stableDiscoveries.observe(iterationCtx, stableCatalog, registry, resp.ToolCalls)
+		}
 		postToolSourceStart := len(transcript)
+		var processEvidence verificationProcessBatch
+		iterationCtx = context.WithValue(iterationCtx, verificationProcessBatchKey{}, &processEvidence)
+		iterationCtx = tools.WithLocalCommandObserver(iterationCtx, processEvidence.capture)
 		if consumer != nil {
 			consumer.completedTools = map[string]completedToolAction{}
 		} else {
@@ -1383,6 +1514,13 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		}, &transcript, &messages); err != nil {
 			return CanonicalRunResult{Events: events, Transcript: transcript}, err
 		}
+		if mergeSearchBatch != nil {
+			mergeSearchBatch()
+		}
+		if adaptiveEnabled {
+			adaptive.observe(transcript[postToolSourceStart:])
+		}
+		verification.observe(transcript[postToolSourceStart:], &processEvidence, l.executionMode == ExecutionModeParallel && len(resp.ToolCalls) > 1)
 		if recoveryWindow {
 			if consumer == nil || recoveryMismatch == nil || len(resp.ToolCalls) != 1 || len(transcript) != postToolSourceStart+1 {
 				err := errors.New("core: edit recovery did not produce one correlated read receipt")
@@ -1405,6 +1543,9 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		if consumer != nil && resp.Content == "" && len(resp.ToolCalls) == 1 && len(transcript) == postToolSourceStart+1 {
 			call := resp.ToolCalls[0]
 			receipt := transcript[len(transcript)-1].Message
+			if resolverBacked && toolCatalogVersioned {
+				previousQuietWait = captureCompletedProcessSessionQuietWait(iterationCtx, consumer, resp, receipt, assistantOrdinal, waitScope)
+			}
 			action := consumer.completedTools[call.ID]
 			if call.Name == "edit" && receipt.Role == string(llm.RoleTool) && receipt.ToolCallID == call.ID &&
 				receipt.ReceiptOutcome == ReceiptOutcomeError && action.editMismatch != nil && action.ordinal == assistantOrdinal {
@@ -1440,7 +1581,7 @@ func preflightDurableRequest(
 	maxTokens int,
 	currentSubmissionIndex int,
 ) ([]llm.Message, int, error) {
-	items := messagesToTurnItems(messages)
+	items := borrowedMessageTurnItems(messages)
 	if err := consumer.validateDurableRequest(items); err != nil {
 		return nil, currentSubmissionIndex, err
 	}
@@ -1487,7 +1628,6 @@ func preflightDurableRequest(
 		return nil, currentSubmissionIndex, fmt.Errorf("%w: preserved current input has no position", ErrDurableCompactionUnsupported)
 	}
 	if err := consumer.commitCompaction(projection, currentInput); err != nil {
-		markRunOutcomeUnknown(ctx)
 		return nil, currentSubmissionIndex, err
 	}
 	return turnItemsToMessages(result.Items), compactedSubmissionIndex, nil
@@ -1523,7 +1663,7 @@ func stageDurableRequestAt(
 	maxTokens int,
 	currentSubmissionIndex int,
 ) ([]llm.Message, int, func() error, error) {
-	items := messagesToTurnItems(messages)
+	items := borrowedMessageTurnItems(messages)
 	if err := consumer.validateDurableRequest(items); err != nil {
 		return nil, currentSubmissionIndex, nil, err
 	}
@@ -1575,11 +1715,7 @@ func stageDurableRequestAt(
 		return nil, currentSubmissionIndex, nil, &RequestEnvelopeError{Reason: "compactor removed the current submission"}
 	}
 	commit := func() error {
-		if err := consumer.commitCompaction(projection, currentInput); err != nil {
-			markRunOutcomeUnknown(ctx)
-			return err
-		}
-		return nil
+		return consumer.commitCompaction(projection, currentInput)
 	}
 	return turnItemsToMessages(result.Items), compactedSubmissionIndex, commit, nil
 }
@@ -1596,13 +1732,12 @@ func preflightNonDurableRequest(
 	if currentSubmissionIndex < 0 || currentSubmissionIndex >= len(messages) {
 		return nil, currentSubmissionIndex, compaction.CompactResult{}, errCurrentSubmissionNotPreserved
 	}
-	items := messagesToTurnItems(messages)
+	items := borrowedMessageTurnItems(messages)
 	items, err := compaction.NormalizeToolCallGroups(items)
 	if err != nil {
 		return nil, currentSubmissionIndex, compaction.CompactResult{}, err
 	}
 	currentSubmissionID := items[currentSubmissionIndex].ID
-	currentSubmission := cloneLLMMessage(messages[currentSubmissionIndex])
 	compacted, result, err := midTurnCompactor.CompactIfNeeded(ctx, items, maxTokens, estimator, withIsolatedCompactorInput(compactor))
 	if err != nil {
 		return nil, currentSubmissionIndex, result, err
@@ -1628,7 +1763,7 @@ func preflightNonDurableRequest(
 		return nil, currentSubmissionIndex, result, errCurrentSubmissionNotPreserved
 	}
 	compactedMessages := turnItemsToMessages(compactedItems)
-	if !reflect.DeepEqual(currentSubmission, compactedMessages[compactedSubmissionIndex]) {
+	if !reflect.DeepEqual(cloneLLMMessage(messages[currentSubmissionIndex]), compactedMessages[compactedSubmissionIndex]) {
 		return nil, currentSubmissionIndex, result, errCurrentSubmissionNotPreserved
 	}
 	return compactedMessages, compactedSubmissionIndex, result, nil
@@ -1708,6 +1843,9 @@ func validateCompleteToolCalls(calls []llm.ToolCall) error {
 	seen := make(map[string]struct{}, len(calls))
 	var payloadBytes int
 	for _, call := range calls {
+		if call.ViaToolInvoke {
+			return errors.New("core: model output contains host tool routing metadata")
+		}
 		if call.ID == "" || call.Name == "" {
 			return errors.New("core: tool call is missing its ID or name")
 		}
@@ -1800,11 +1938,21 @@ func hasUnknownToolOutcome(err error) bool {
 // mid-turn compaction pipeline. Tool-result messages are mapped to the
 // TurnItem.ToolResult field so compactors (e.g. MicroCompactor) can replace
 // them with placeholders.
-func messagesToTurnItems(msgs []llm.Message) []compaction.TurnItem {
-	canonical := make([]AgentMessage, len(msgs))
-	finishReasons := make([]string, len(msgs))
-	for i, message := range msgs {
-		canonical[i] = AgentMessage{
+func messagesToTurnItems(messages []llm.Message) []compaction.TurnItem {
+	items := borrowedMessageTurnItems(messages)
+	for i := range items {
+		items[i] = cloneCompactionTurnItem(items[i])
+	}
+	return items
+}
+
+// borrowedMessageTurnItems gives preflight its own item storage. Nested values
+// remain read-only until an isolated copy is passed to the compactor.
+func borrowedMessageTurnItems(messages []llm.Message) []compaction.TurnItem {
+	items := make([]compaction.TurnItem, len(messages))
+	var targets map[string]string
+	for i, message := range messages {
+		items[i] = newMessageTurnItem(i, AgentMessage{
 			Role:           string(message.Role),
 			Content:        message.Content,
 			ContentBlocks:  message.ContentBlocks,
@@ -1814,10 +1962,15 @@ func messagesToTurnItems(msgs []llm.Message) []compaction.TurnItem {
 			ToolName:       message.Name,
 			ReceiptOutcome: message.Runtime.ReceiptOutcome,
 			Runtime:        message.Runtime,
+		}, message.FinishReason)
+		if message.Role == llm.RoleTool {
+			target, routed := targets[message.ToolCallID]
+			items[i].ProviderToolInvokeReceipt = routed && target == message.Name
+		} else {
+			targets = stableToolReceiptTargets(message)
 		}
-		finishReasons[i] = message.FinishReason
 	}
-	return agentMessagesToTurnItemsWithFinish(canonical, finishReasons)
+	return items
 }
 
 func cloneLLMMessage(message llm.Message) llm.Message {
@@ -1835,51 +1988,48 @@ func cloneLLMMessage(message llm.Message) llm.Message {
 // agentMessagesToTurnItems retains source metadata while preparing the
 // canonical Agent history for a durable request preflight.
 func agentMessagesToTurnItems(messages []AgentMessage) []compaction.TurnItem {
-	return agentMessagesToTurnItemsWithFinish(messages, nil)
-}
-
-func agentMessagesToTurnItemsWithFinish(messages []AgentMessage, finishReasons []string) []compaction.TurnItem {
-	canonical := cloneAgentMessages(messages)
-	items := make([]compaction.TurnItem, len(canonical))
-	for i, message := range canonical {
-		item := compaction.TurnItem{
-			ID:             fmt.Sprintf("msg-%d", i),
-			Role:           string(message.Role),
-			ContentBlocks:  message.ContentBlocks,
-			Usage:          message.Usage,
-			ToolCalls:      message.ToolCalls,
-			ToolCallID:     message.ToolCallID,
-			ToolName:       message.ToolName,
-			ReceiptOutcome: message.ReceiptOutcome,
-			Runtime:        message.Runtime,
-		}
-		if i < len(finishReasons) {
-			item.FinishReason = finishReasons[i]
-		}
-		if message.Role == compaction.RoleTool {
-			item.ToolResult = message.Content
-		} else {
-			item.Content = message.Content
-		}
-		if message.Role == compaction.RoleUser {
-			sourceKind := message.Runtime.Source.Kind
-			if sourceKind == llm.SourceRunSummary {
-				item.IsCompaction = true
-			} else if sourceKind == llm.SourcePriorPublished {
-				if raw, ok := compaction.UnwrapUntrustedSummaryContext(item.Content); ok {
-					item.Content = raw
-					item.IsCompaction = true
-				}
-			}
-			if item.IsCompaction {
-				if raw, ok := compaction.UnwrapUntrustedSummaryContext(item.Content); ok {
-					item.Content = raw
-				}
-			}
-		}
-		items[i] = item
+	items := make([]compaction.TurnItem, len(messages))
+	for i, message := range messages {
+		items[i] = newMessageTurnItem(i, cloneAgentMessage(message), "")
 	}
 	return items
+}
+
+func newMessageTurnItem(i int, message AgentMessage, finishReason string) compaction.TurnItem {
+	item := compaction.TurnItem{
+		ID:             "msg-" + strconv.Itoa(i),
+		Role:           message.Role,
+		ContentBlocks:  message.ContentBlocks,
+		Usage:          message.Usage,
+		ToolCalls:      message.ToolCalls,
+		ToolCallID:     message.ToolCallID,
+		ToolName:       message.ToolName,
+		ReceiptOutcome: message.ReceiptOutcome,
+		Runtime:        message.Runtime,
+		FinishReason:   finishReason,
+	}
+	if message.Role == compaction.RoleTool {
+		item.ToolResult = message.Content
+	} else {
+		item.Content = message.Content
+	}
+	if message.Role == compaction.RoleUser {
+		sourceKind := message.Runtime.Source.Kind
+		if sourceKind == llm.SourceRunSummary {
+			item.IsCompaction = true
+		} else if sourceKind == llm.SourcePriorPublished {
+			if raw, ok := compaction.UnwrapUntrustedSummaryContext(item.Content); ok {
+				item.Content = raw
+				item.IsCompaction = true
+			}
+		}
+		if item.IsCompaction {
+			if raw, ok := compaction.UnwrapUntrustedSummaryContext(item.Content); ok {
+				item.Content = raw
+			}
+		}
+	}
+	return item
 }
 
 // turnItemsToMessages converts compacted items back to model history. Summary
@@ -1951,12 +2101,29 @@ func (l *LoopAgent) streamGenerateWithPreparedBudget(
 		return nil, &RequestEnvelopeError{Reason: "prepared generation options cannot be copied for dispatch", Cause: err}
 	}
 	ctx = llm.WithPreparedRequestPlan(ctx, plan)
-	return l.streamGenerateWithBudget(ctx, model, plan.Messages(), []llm.Option{option}, es, budget, publishIncremental)
+	return l.streamGenerateProviderView(ctx, model, plan.Messages(), []llm.Option{option}, es, budget, publishIncremental)
 }
 
 func (l *LoopAgent) streamGenerateWithBudget(ctx context.Context, model llm.BaseChatModel, messages []llm.Message, toolOpts []llm.Option, es EventStream, budget *guardedStreamBudget, publishIncremental bool) (*llm.Message, error) {
+	if _, prepared := llm.PreparedRequestPlanFromContext(ctx); !prepared {
+		messages = projectIncrementalFileReads(ctx, messages)
+	}
+	return l.streamGenerateProviderView(ctx, model, messages, toolOpts, es, budget, publishIncremental)
+}
+
+// A candidate may be rejected at completion or during tool routing. Keep it
+// out of the live stream until RunCanonical can publish the accepted message.
+type deferredAssistantContentKey struct{}
+
+func (l *LoopAgent) streamGenerateProviderView(ctx context.Context, model llm.BaseChatModel, messages []llm.Message, toolOpts []llm.Option, es EventStream, budget *guardedStreamBudget, publishIncremental bool) (*llm.Message, error) {
+	publishIncremental = publishIncremental && ctx.Value(deferredAssistantContentKey{}) == nil
+	if l.projectPromptCheck != nil {
+		if err := l.projectPromptCheck(ctx); err != nil {
+			return nil, &RequestEnvelopeError{Reason: "project prompt scope is no longer current", Cause: err}
+		}
+	}
 	streamCtx, cancel := context.WithCancelCause(ctx)
-	ch, err := model.Stream(streamCtx, messages, toolOpts...)
+	ch, err := model.Stream(streamCtx, projectStableToolHistory(messages), toolOpts...)
 	if err != nil {
 		cause := context.Cause(ctx)
 		if cause == nil {
@@ -2120,6 +2287,7 @@ func (l *LoopAgent) streamGenerateWithBudget(ctx context.Context, model llm.Base
 		}
 	}
 	cancel(nil)
+	acceptIncrementalFileReads(ctx, messages)
 	return response, nil
 }
 
@@ -2286,8 +2454,17 @@ func (l *LoopAgent) generateWithContinuationAndCompactionState(
 
 		// Build a continuation conversation: the original messages plus the
 		// partial assistant response so the model picks up where it left off.
-		contMsgs := make([]llm.Message, len(messages), len(messages)+1)
-		copy(contMsgs, messages)
+		continuationHistory := projectIncrementalFileReads(ctx, messages)
+		if request := historyResultRequestFrom(ctx); request != nil {
+			continuationHistory = request.state.project(ctx, continuationHistory, request.allowed, false, 0, estimator).messages
+		}
+		contMsgs := make([]llm.Message, len(continuationHistory), len(continuationHistory)+1)
+		copy(contMsgs, continuationHistory)
+		if control, ok := ctx.Value(stableToolSearchFeedbackKey{}).(llm.Message); ok {
+			contMsgs = append(contMsgs, control)
+		} else if control, ok := ctx.Value(verificationControlKey{}).(llm.Message); ok {
+			contMsgs = append(contMsgs, control)
+		}
 		contMsgs = append(contMsgs, llm.Message{
 			Role:         llm.RoleAssistant,
 			Content:      resp.Content,
@@ -2302,7 +2479,7 @@ func (l *LoopAgent) generateWithContinuationAndCompactionState(
 		if operationErr != nil {
 			return nil, operationErr
 		}
-		contResp, contErr := l.streamGenerateWithBudget(contCtx, model, contMsgs, toolOpts, es, budget, !guarded)
+		contResp, contErr := l.streamGenerateProviderView(contCtx, model, contMsgs, isolateToolOptions(toolOpts), es, budget, !guarded)
 		if contErr != nil {
 			return nil, fmt.Errorf("core: continuation %d failed: %w", attempt+1, contErr)
 		}
@@ -2370,7 +2547,7 @@ func (l *LoopAgent) generateWithContinuationAndCompactionState(
 		if candidateBytes > guard.MaxCandidateBytes() {
 			return nil, fmt.Errorf("core: guarded response payload exceeds %d-byte candidate limit", guard.MaxCandidateBytes())
 		}
-		if es != nil && resp.Content != "" {
+		if es != nil && resp.Content != "" && ctx.Value(deferredAssistantContentKey{}) == nil {
 			budget.visible = true
 			_ = es.Send(stampAgentEvent(agentEventCoordinatesFromContext(ctx), AgentEvent{Kind: "message", Content: resp.Content, Timestamp: time.Now(), Incremental: true})) //nolint:errcheck
 		}
@@ -2542,7 +2719,7 @@ func (l *LoopAgent) repairFinalPIIGuardDenial(
 	if err := CheckRunGeneration(ctx); err != nil {
 		return nil, err
 	}
-	if es != nil && response.Content != "" {
+	if es != nil && response.Content != "" && ctx.Value(deferredAssistantContentKey{}) == nil {
 		_ = es.Send(stampAgentEvent(agentEventCoordinatesFromContext(ctx), AgentEvent{Kind: "message", Content: response.Content, Timestamp: time.Now(), Incremental: true})) //nolint:errcheck
 	}
 	return response, nil
@@ -2572,6 +2749,15 @@ func (l *LoopAgent) runMainProviderOperation(
 	var requestPlan *llm.PreparedRequestPlan
 	var selectionSource llm.CandidateSelectionSource
 	var staleSelectionRetries int
+	historyRequest := historyResultRequestFrom(ctx)
+	var legacyView historyResultView
+	control, hasControl := ctx.Value(editLoopRecoveryControlKey{}).(llm.Message)
+	if !hasControl {
+		control, hasControl = ctx.Value(stableToolSearchFeedbackKey{}).(llm.Message)
+	}
+	if !hasControl {
+		control, hasControl = ctx.Value(verificationControlKey{}).(llm.Message)
+	}
 	if operationActive {
 		var err error
 		requestBase, err = newPreparedRequestBase(toolOpts)
@@ -2579,9 +2765,8 @@ func (l *LoopAgent) runMainProviderOperation(
 			return nil, currentMessages, currentSubmissionIndex, nil, err
 		}
 		requestBase.multimodalTokensPerItemReserve = multimodalTokensPerItemReserve
-		if recovery, ok := ctx.Value(editLoopRecoveryControlKey{}).(llm.Message); ok {
-			recoveryCopy := recovery
-			requestBase.recoveryControl = &recoveryCopy
+		if hasControl {
+			requestBase.recoveryControl = &control
 		}
 		proposal, proposalErr := initialMainCandidateProposal(ctx, model)
 		if proposalErr != nil {
@@ -2596,6 +2781,21 @@ func (l *LoopAgent) runMainProviderOperation(
 			return nil, currentMessages, currentSubmissionIndex, nil, err
 		}
 		ctx = llm.WithPreparedRequestPlan(ctx, requestPlan)
+	} else {
+		toolOpts = isolateToolOptions(toolOpts)
+		legacyView.messages = currentMessages
+		if historyRequest != nil {
+			var err error
+			var legacyControl *llm.Message
+			if hasControl {
+				legacyControl = &control
+			}
+			legacyView, currentMessages, currentSubmissionIndex, err = prepareLegacyHistoryResultRequest(ctx, historyRequest, currentMessages,
+				currentSubmissionIndex, consumer, midTurnCompactor, compactor, estimator, maxTokens, multimodalTokensPerItemReserve, legacyControl)
+			if err != nil {
+				return nil, currentMessages, currentSubmissionIndex, nil, err
+			}
+		}
 	}
 	runSchedule := func(operationCtx context.Context, dispatchModel llm.BaseChatModel) error {
 		for {
@@ -2605,7 +2805,15 @@ func (l *LoopAgent) runMainProviderOperation(
 			if requestPlan != nil {
 				candidate, callErr = l.streamGenerateWithPreparedBudget(operationCtx, dispatchModel, requestPlan, es, attemptBudget, !guarded)
 			} else {
-				candidate, callErr = l.streamGenerateWithBudget(operationCtx, dispatchModel, currentMessages, toolOpts, es, attemptBudget, !guarded)
+				requestMessages := legacyView.messages
+				if hasControl {
+					requestMessages = (preparedRequestBase{recoveryControl: &control}).projectedMessages(requestMessages)
+				}
+				if historyRequest != nil {
+					candidate, callErr = l.streamGenerateProviderView(operationCtx, dispatchModel, requestMessages, toolOpts, es, attemptBudget, !guarded)
+				} else {
+					candidate, callErr = l.streamGenerateWithBudget(operationCtx, dispatchModel, requestMessages, toolOpts, es, attemptBudget, !guarded)
+				}
 			}
 			if callErr == nil {
 				if candidate == nil {
@@ -2613,6 +2821,14 @@ func (l *LoopAgent) runMainProviderOperation(
 				}
 				response = candidate
 				successfulBudget = attemptBudget
+				if historyRequest != nil {
+					if requestPlan == nil {
+						historyRequest.state.accept(legacyView)
+					} else {
+						historyRequest.acceptPrepared(requestPlan)
+					}
+					historyRequest.state.observeCache(requestPlan, candidate.Usage)
+				}
 				return nil
 			}
 			if attemptBudget.assistantText {
@@ -2877,19 +3093,63 @@ func (l *LoopAgent) recoverPreparedOverflowAttempt(
 	if err := owner.planCandidateProposal(proposal); err != nil {
 		return nil, nil, currentSubmissionIndex, nil, false, err
 	}
-	compacted, compactedIndex, err := compactPreparedOverflowRequest(
-		ctx, messages, currentSubmissionIndex, consumer, compactor, estimator, failedPlan.Estimate().MessageBudget,
-	)
+	// A provider-rejected request can still fit our local estimate. Give the
+	// compactor a strictly smaller target, and verify the actual new envelope
+	// before either publishing its projection or attempting another dispatch.
+	failedEstimate := failedPlan.Estimate()
+	target := min(failedEstimate.MessageBudget, failedEstimate.AccountedMessages.Tokens-1)
+	recoveryCtx := llm.WithCandidateProposal(ctx, proposal)
+	if request := historyResultRequestFrom(ctx); request != nil {
+		// Try another request-only reduction before committing a new durable
+		// summary. The retry target is below the actual rejected request.
+		presentation := projectIncrementalFileReads(recoveryCtx, messages)
+		raw, err := prepareRequestPlanFromFileView(recoveryCtx, proposal, presentation, requestBase, estimator, maxTokens)
+		if err != nil {
+			return nil, nil, currentSubmissionIndex, nil, false, err
+		}
+		projected, view, err := prepareHistoryResultPlan(recoveryCtx, request, proposal, presentation, requestBase, estimator, maxTokens, raw, target, false)
+		if err != nil {
+			return nil, nil, currentSubmissionIndex, nil, false, err
+		}
+		if projected != nil {
+			recoveryBudget := &guardedStreamBudget{}
+			response, err := l.streamGenerateWithPreparedBudget(llm.WithPreparedRequestPlan(recoveryCtx, projected), model, projected, es, recoveryBudget, false)
+			if err != nil {
+				return nil, nil, currentSubmissionIndex, nil, false, err
+			}
+			if response == nil {
+				return nil, nil, currentSubmissionIndex, nil, false, errors.New("core: overflow recovery returned a nil response")
+			}
+			request.state.accept(view)
+			request.state.observeCache(projected, response.Usage)
+			return response, messages, currentSubmissionIndex, recoveryBudget, true, nil
+		}
+	}
+	messageBudget, err := requestBase.compactionMessageBudget(target, estimator)
 	if err != nil {
 		return nil, nil, currentSubmissionIndex, nil, false, err
 	}
-	recoveryCtx := llm.WithCandidateProposal(ctx, proposal)
-	requestPlan, compacted, compactedIndex, err := prepareAdmittedRequestPlan(
-		recoveryCtx, proposal, compacted, compactedIndex, requestBase, consumer,
-		compaction.NewMidTurnCompact(), compactor, estimator, maxTokens,
+	compacted, compactedIndex, commit, err := compactPreparedMessagesForAdmission(
+		ctx, messages, consumer, nil, compactor, estimator, messageBudget,
+		failedEstimate.Multimodal.Tokens, currentSubmissionIndex,
 	)
 	if err != nil {
-		return nil, compacted, compactedIndex, nil, false, err
+		return nil, nil, currentSubmissionIndex, nil, false, &RequestEnvelopeError{Reason: "overflow request compaction failed", Cause: err}
+	}
+	requestPlan, err := prepareRequestPlan(recoveryCtx, proposal, compacted, requestBase, estimator, maxTokens)
+	if err != nil {
+		return nil, nil, currentSubmissionIndex, nil, false, err
+	}
+	if estimate := requestPlan.Estimate(); !envelopeEstimateFits(estimate) || estimate.AccountedMessages.Tokens > target {
+		return nil, nil, currentSubmissionIndex, nil, false, &RequestEnvelopeError{Reason: "overflow compaction did not reduce the request within budget"}
+	}
+	if commit != nil {
+		if err := recoveryCtx.Err(); err != nil {
+			return nil, nil, currentSubmissionIndex, nil, false, err
+		}
+		if err := commit(); err != nil {
+			return nil, nil, currentSubmissionIndex, nil, false, err
+		}
 	}
 	recoveryCtx = llm.WithPreparedRequestPlan(recoveryCtx, requestPlan)
 	recoveryBudget := &guardedStreamBudget{}
@@ -2899,6 +3159,9 @@ func (l *LoopAgent) recoverPreparedOverflowAttempt(
 	}
 	if response == nil {
 		return nil, nil, currentSubmissionIndex, nil, false, errors.New("core: overflow recovery returned a nil response")
+	}
+	if request := historyResultRequestFrom(ctx); request != nil {
+		request.state.observeCache(requestPlan, response.Usage)
 	}
 	return response, compacted, compactedIndex, recoveryBudget, true, nil
 }
@@ -2953,7 +3216,6 @@ func compactOverflowRequest(
 			return nil, err
 		}
 		if err := consumer.commitCompaction(projection, currentInput); err != nil {
-			markRunOutcomeUnknown(ctx)
 			return nil, err
 		}
 	}
@@ -3002,98 +3264,6 @@ func initialMainCandidateProposal(ctx context.Context, model llm.BaseChatModel) 
 		Reason:      llm.CandidateInitial,
 		Antecedent:  llm.CandidateAntecedent{Kind: llm.AntecedentInitial},
 	}, nil
-}
-
-func compactPreparedOverflowRequest(
-	ctx context.Context,
-	messages []llm.Message,
-	currentSubmissionIndex int,
-	consumer *runCommitConsumer,
-	compactor compaction.Compactor,
-	estimator compaction.TokenEstimator,
-	messageBudget int,
-) ([]llm.Message, int, error) {
-	if compactor == nil || estimator == nil || messageBudget <= 0 {
-		return nil, currentSubmissionIndex, &RequestEnvelopeError{Reason: "overflow recovery requires a positive prepared message budget and compactor"}
-	}
-	textBudget, err := preparedCompactionMessageBudget(messages, estimator, messageBudget, 0)
-	if err != nil {
-		return nil, currentSubmissionIndex, err
-	}
-	items := messagesToTurnItems(messages)
-	if currentSubmissionIndex < 0 || currentSubmissionIndex >= len(items) {
-		return nil, currentSubmissionIndex, &RequestEnvelopeError{Reason: "current submission cannot be preserved during overflow recovery"}
-	}
-	currentID := items[currentSubmissionIndex].ID
-	currentMessage := cloneLLMMessage(messages[currentSubmissionIndex])
-	if consumer != nil {
-		if consumer.source == nil {
-			return nil, currentSubmissionIndex, ErrRunCommitCompactionProjectionUnavailable
-		}
-		if err := consumer.validateDurableRequest(items); err != nil {
-			return nil, currentSubmissionIndex, err
-		}
-	}
-	if err := compaction.ValidateCompactionEligible(items); err != nil {
-		return nil, currentSubmissionIndex, &RequestEnvelopeError{Reason: "overflow request contains non-compaction-safe content", Cause: err}
-	}
-	var durableCurrentInput compaction.TurnItem
-	if consumer != nil {
-		var err error
-		durableCurrentInput, err = captureDurableCurrentInput(items, consumer.source, consumer.runID)
-		if err != nil {
-			return nil, currentSubmissionIndex, err
-		}
-	}
-	result, err := compaction.CompactPreservingImages(ctx, compactor, cloneCompactionTurnItems(items), textBudget, estimator)
-	if err != nil {
-		return nil, currentSubmissionIndex, &RequestEnvelopeError{Reason: "overflow request compaction failed", Cause: err}
-	}
-	if reflect.DeepEqual(items, result.Items) {
-		return nil, currentSubmissionIndex, &RequestEnvelopeError{Reason: "overflow request compaction made no progress"}
-	}
-	compactedItems, err := compaction.NormalizeToolCallGroups(result.Items)
-	if err != nil {
-		return nil, currentSubmissionIndex, &RequestEnvelopeError{Reason: "overflow compactor returned invalid tool-call groups", Cause: err}
-	}
-	var durableProjection CompactionProjection
-	if consumer != nil {
-		result.Items = compactedItems
-		durableProjection, err = validateDurableCompactionResult(items, result, consumer.source, consumer.runID)
-		if err != nil {
-			return nil, currentSubmissionIndex, err
-		}
-		if err := bindActiveProcessSessionSummary(consumer, &durableProjection, &result, textBudget, estimator); err != nil {
-			return nil, currentSubmissionIndex, err
-		}
-		if err := validateDurableCurrentInputPreserved(durableCurrentInput, compactedItems); err != nil {
-			return nil, currentSubmissionIndex, err
-		}
-	}
-	compactedSubmissionIndex := -1
-	for index, item := range compactedItems {
-		if item.ID != currentID {
-			continue
-		}
-		if compactedSubmissionIndex >= 0 {
-			return nil, currentSubmissionIndex, &RequestEnvelopeError{Reason: "overflow compactor duplicated the current submission"}
-		}
-		compactedSubmissionIndex = index
-	}
-	if compactedSubmissionIndex < 0 {
-		return nil, currentSubmissionIndex, &RequestEnvelopeError{Reason: "overflow compactor removed the current submission"}
-	}
-	compactedMessages := turnItemsToMessages(compactedItems)
-	if !reflect.DeepEqual(currentMessage, compactedMessages[compactedSubmissionIndex]) {
-		return nil, currentSubmissionIndex, &RequestEnvelopeError{Reason: "overflow compactor changed the current submission"}
-	}
-	if consumer != nil {
-		if err := consumer.commitCompaction(durableProjection, durableCurrentInput); err != nil {
-			markRunOutcomeUnknown(ctx)
-			return nil, currentSubmissionIndex, err
-		}
-	}
-	return compactedMessages, compactedSubmissionIndex, nil
 }
 
 func providerOperationContext(ctx context.Context, model llm.BaseChatModel, kind llm.ProviderOperationKind) (context.Context, bool, error) {
@@ -3219,6 +3389,77 @@ func lastUserQuery(msgs []llm.Message) string {
 	return ""
 }
 
+const (
+	maxToolWindowMessages = 512
+	maxToolWindowInputs   = 64
+	maxToolWindowBytes    = 64 * 1024
+)
+
+func toolWindowUserInputs(history []AgentMessage) (recent []string, anchor string) {
+	var inputs []string
+	var textBytes int
+	ambiguousInput := false
+	for index := len(history) - 1; index >= 0; index-- {
+		if len(history)-index > maxToolWindowMessages {
+			return nil, ""
+		}
+		entry := history[index]
+		if entry.Runtime.CompactionMarker || entry.Runtime.Source.Kind == llm.SourceRunSummary {
+			break
+		}
+		if entry.Role != string(llm.RoleUser) || entry.ToolCallID != "" || entry.ToolName != "" || len(entry.ToolCalls) > 0 {
+			continue
+		}
+		switch entry.Runtime.Source.Kind {
+		case llm.SourceNone, llm.SourcePriorPublished, llm.SourceRunTranscript:
+		default:
+			continue
+		}
+		switch entry.InputKind {
+		case InputKindUser, InputKindSteering, InputKindFollowUp:
+		case "":
+			// Untyped legacy text without published coordinates can include a
+			// compaction summary whose runtime marker was stripped on restore.
+			if entry.Runtime.Source.Kind != llm.SourcePriorPublished {
+				continue
+			}
+		default:
+			continue
+		}
+		content := entry.Content
+		if entry.ContentBlocks != nil {
+			// Multiple blocks can describe separate images or refer to them.
+			// Treat that window as ambiguous instead of combining its fragments.
+			if len(entry.ContentBlocks) != 1 || entry.ContentBlocks[0].Type != "text" {
+				ambiguousInput = true
+				break
+			}
+			content = entry.ContentBlocks[0].Text
+		}
+		if len(content) > tools.MaxToolWindowInputBytes {
+			ambiguousInput = true
+			break
+		}
+		if textBytes+len(content) > maxToolWindowBytes {
+			return nil, ""
+		}
+		textBytes += len(content)
+		if strings.TrimSpace(content) != "" {
+			if len(inputs) == maxToolWindowInputs {
+				return nil, ""
+			}
+			inputs = append(inputs, content)
+		}
+	}
+	slices.Reverse(inputs)
+	if len(inputs) == 0 || ambiguousInput {
+		// Only an identifiable intent in the later text can start a window
+		// after a request that could not be assessed.
+		return inputs, ""
+	}
+	return inputs[1:], inputs[0]
+}
+
 // defsToLLMTools converts tool definitions to LLM tool definitions.
 func defsToLLMTools(defs []tools.ToolDefinition) []llm.ToolDefinition {
 	llmTools := make([]llm.ToolDefinition, 0, len(defs))
@@ -3228,27 +3469,26 @@ func defsToLLMTools(defs []tools.ToolDefinition) []llm.ToolDefinition {
 			Description: d.Description(),
 		}
 		if p, ok := d.(tools.Parameterized); ok {
-			td.Parameters = p.Parameters()
+			td.Parameters = cloneProtocolJSONValue(p.Parameters())
 		}
 		llmTools = append(llmTools, td)
 	}
 	return llmTools
 }
 
-// restrictToolSearchDefinitions preserves ranking while retaining only the
-// authoritative definitions from this run's restricted catalog.
-func restrictToolSearchDefinitions(ranked, catalog []tools.ToolDefinition) []tools.ToolDefinition {
-	byName := make(map[string]tools.ToolDefinition, len(catalog))
+func toolRankingProvider(catalog []tools.ToolDefinition) tools.TopToolsProvider {
+	var fallback tools.TopToolsProvider
 	for _, definition := range catalog {
-		byName[definition.Name()] = definition
-	}
-	filtered := make([]tools.ToolDefinition, 0, len(ranked))
-	for _, definition := range ranked {
-		if allowed, ok := byName[definition.Name()]; ok {
-			filtered = append(filtered, allowed)
+		if ranker, ok := definition.(tools.TopToolsProvider); ok {
+			if definition.Name() == "tool_search" {
+				return ranker
+			}
+			if fallback == nil {
+				fallback = ranker
+			}
 		}
 	}
-	return filtered
+	return fallback
 }
 
 type toolSearchPromotionState struct {
@@ -3261,10 +3501,11 @@ type toolSearchPromotionState struct {
 	active          []string
 }
 
-func (s *toolSearchPromotionState) beginRun(runID string, catalogVersion, inputGeneration int, query string) {
+func (s *toolSearchPromotionState) beginRun(runID string, catalogVersion, inputGeneration int, query string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.initialized || s.runID != runID || s.catalogVersion != catalogVersion || s.inputGeneration != inputGeneration || s.query != query {
+	changed := !s.initialized || s.runID != runID || s.catalogVersion != catalogVersion || s.inputGeneration != inputGeneration || s.query != query
+	if changed {
 		s.active = nil
 	}
 	s.runID = runID
@@ -3272,6 +3513,7 @@ func (s *toolSearchPromotionState) beginRun(runID string, catalogVersion, inputG
 	s.inputGeneration = inputGeneration
 	s.query = query
 	s.initialized = true
+	return changed
 }
 
 func (s *toolSearchPromotionState) clear() {
@@ -3287,8 +3529,73 @@ func (s *toolSearchPromotionState) snapshot() []string {
 	return append([]string(nil), s.active...)
 }
 
-func (s *toolSearchPromotionState) promote(matches []string, visible []tools.ToolDefinition, limit int) string {
-	if limit <= 0 {
+// observeSearchBatch accumulates only proven search completions. Multiple
+// searches share seats, so their receipts list matches without promising
+// declarations and selection resolves the contenders in assistant call order.
+func (s *toolSearchPromotionState) observeSearchBatch(
+	ctx context.Context,
+	calls []llm.ToolCall,
+	registry tools.ToolRegistry,
+	version int,
+	catalog, visible []tools.ToolDefinition,
+	disclosure toolDisclosure,
+) (context.Context, func()) {
+	var searchIDs []string
+	for _, call := range calls {
+		if call.Name == "tool_search" {
+			searchIDs = append(searchIDs, call.ID)
+		}
+	}
+	if len(searchIDs) == 0 {
+		return ctx, nil
+	}
+	versioned, verifiable := registry.(interface{ Version() int })
+	currentCatalog := func() bool { return verifiable && versioned.Version() == version }
+	var mu sync.Mutex
+	matches := make(map[string][]string, len(searchIDs))
+	ctx = tools.WithToolSearchPromotionObserver(ctx, func(event tools.ToolSearchPromotion) string {
+		if event.CallID == "" || !slices.Contains(searchIDs, event.CallID) ||
+			event.Identity.RegistrationSource != tools.RegistrationSourceTrustedControl ||
+			event.Identity.ToolName != "tool_search" ||
+			event.Identity.RegistrationGeneration == 0 {
+			return ""
+		}
+		if event.Query == "" {
+			return "Use a non-empty tool_search query before promoting schemas."
+		}
+		if !event.RegistryVersioned || event.RegistryVersion != version || !currentCatalog() {
+			s.clear()
+			return "The tool catalog changed; search again before using a newly found tool."
+		}
+		names := authoritativeToolSearchMatches(event.MatchedNames, catalog, disclosure.limit)
+		if len(searchIDs) == 1 {
+			return s.promote(names, visible, maxCompactToolPromotions, disclosure)
+		}
+		mu.Lock()
+		matches[event.CallID] = names
+		mu.Unlock()
+		return ""
+	})
+	if len(searchIDs) == 1 {
+		return ctx, nil
+	}
+	return ctx, func() {
+		if !currentCatalog() {
+			s.clear()
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, callID := range searchIDs {
+			if names := matches[callID]; len(names) > 0 {
+				s.promote(names, visible, maxCompactToolPromotions, disclosure)
+			}
+		}
+	}
+}
+
+func (s *toolSearchPromotionState) promote(matches []string, visible []tools.ToolDefinition, promotionLimit int, disclosure toolDisclosure) string {
+	if promotionLimit <= 0 {
 		return ""
 	}
 	s.mu.Lock()
@@ -3299,16 +3606,16 @@ func (s *toolSearchPromotionState) promote(matches []string, visible []tools.Too
 			visibleNames[definition.Name()] = true
 		}
 	}
-	essentialNames := make(map[string]bool, len(compactToolEssentialNames))
-	seatLimit := compactToolVisibilityLimit
-	for _, name := range compactToolEssentialNames {
+	essentialNames := make(map[string]bool, len(disclosure.pinned))
+	seatLimit := disclosure.limit
+	for _, name := range disclosure.pinned {
 		essentialNames[name] = true
 		if visibleNames[name] {
 			seatLimit--
 		}
 	}
-	if seatLimit > limit {
-		seatLimit = limit
+	if seatLimit > promotionLimit {
+		seatLimit = promotionLimit
 	}
 	if seatLimit <= 0 {
 		return ""
@@ -3356,21 +3663,28 @@ func indexOfString(values []string, value string) int {
 	return -1
 }
 
-// compactToolDefinitions returns only definitions from the pinned catalog.
-// Essential names are stable, recent search matches take priority next, and
-// ranked definitions fill any remaining slots. Search visibility never
-// changes the underlying registry or its dispatch policy.
-func compactToolDefinitions(ranked, catalog []tools.ToolDefinition, promoted []string) []tools.ToolDefinition {
+type toolDisclosure struct {
+	limit     int
+	pinned    []string
+	preferred []string
+	stock     []string
+}
+
+// selectDefinitions returns only definitions from the pinned catalog.
+// Essential names take precedence over recent search matches, followed by
+// configured preferences, core stock tools and ranked definitions. Selection
+// leaves dispatch policy to the registry.
+func (p toolDisclosure) selectDefinitions(ranked, catalog []tools.ToolDefinition, promoted []string) []tools.ToolDefinition {
 	authoritative := make(map[string]tools.ToolDefinition, len(catalog))
 	for _, definition := range catalog {
 		if definition != nil {
 			authoritative[definition.Name()] = definition
 		}
 	}
-	selected := make([]tools.ToolDefinition, 0, compactToolVisibilityLimit)
-	selectedNames := make(map[string]bool, compactToolVisibilityLimit)
+	selected := make([]tools.ToolDefinition, 0, p.limit)
+	selectedNames := make(map[string]bool, p.limit)
 	appendName := func(name string) {
-		if len(selected) >= compactToolVisibilityLimit || selectedNames[name] {
+		if len(selected) >= p.limit || selectedNames[name] {
 			return
 		}
 		definition, ok := authoritative[name]
@@ -3380,17 +3694,42 @@ func compactToolDefinitions(ranked, catalog []tools.ToolDefinition, promoted []s
 		selected = append(selected, definition)
 		selectedNames[name] = true
 	}
-	for _, name := range compactToolEssentialNames {
+	for _, name := range p.pinned {
 		appendName(name)
 	}
+	pinnedCount := len(selected)
 	for index := len(promoted) - 1; index >= 0; index-- {
 		appendName(promoted[index])
+	}
+	for _, name := range p.preferred {
+		appendName(name)
+	}
+	for _, name := range p.stock {
+		if tools.IsPreparedStockToolDefinition(authoritative[name], name) {
+			appendName(name)
+		}
 	}
 	for _, definition := range ranked {
 		if definition != nil {
 			appendName(definition.Name())
 		}
 	}
+	for _, definition := range catalog {
+		if definition != nil {
+			appendName(definition.Name())
+		}
+	}
+	slices.SortFunc(selected[pinnedCount:], func(a, b tools.ToolDefinition) int {
+		aStock := slices.Contains(p.stock, a.Name()) && tools.IsPreparedStockToolDefinition(a, a.Name())
+		bStock := slices.Contains(p.stock, b.Name()) && tools.IsPreparedStockToolDefinition(b, b.Name())
+		if aStock != bStock {
+			if aStock {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Name(), b.Name())
+	})
 	return selected
 }
 
@@ -3419,15 +3758,49 @@ func authoritativeToolSearchMatches(names []string, catalog []tools.ToolDefiniti
 	return matches
 }
 
-// buildToolOpts builds LLM generation options from tool definitions and an
-// optional thinking config. Used to rebuild tool options per-iteration when
-// dynamic tool filtering is active.
-func buildToolOpts(defs []tools.ToolDefinition, thinkingCfg *llm.ThinkingConfig) []llm.Option {
-	opts := []llm.Option{llm.WithTools(defsToLLMTools(defs))}
+func projectModelSchemas(schemas map[string]llm.ToolDefinition, visible []tools.ToolDefinition) []llm.ToolDefinition {
+	projected := make([]llm.ToolDefinition, 0, len(visible))
+	for _, definition := range visible {
+		if schema, ok := schemas[definition.Name()]; ok {
+			projected = append(projected, schema)
+		}
+	}
+	return projected
+}
+
+func cloneLLMTools(definitions []llm.ToolDefinition) []llm.ToolDefinition {
+	cloned := slices.Clone(definitions)
+	for index := range cloned {
+		cloned[index].Parameters = cloneProtocolJSONValue(cloned[index].Parameters)
+	}
+	return cloned
+}
+
+// buildToolOpts borrows the run's immutable schema snapshot. The prepared
+// request materializer owns its copy. Legacy dispatch uses isolateToolOptions.
+func buildToolOpts(defs []llm.ToolDefinition, thinkingCfg *llm.ThinkingConfig) []llm.Option {
+	var opts []llm.Option
+	if len(defs) > 0 {
+		opts = append(opts, llm.WithTools(defs))
+	}
 	if thinkingCfg != nil {
 		opts = append(opts, llm.WithThinking(*thinkingCfg))
 	}
 	return opts
+}
+
+func isolateToolOptions(options []llm.Option) []llm.Option {
+	if len(options) == 0 {
+		return nil
+	}
+	return []llm.Option{func(settings *llm.GenerationOptions) {
+		for _, option := range options {
+			if option != nil {
+				option(settings)
+			}
+		}
+		settings.Tools = cloneLLMTools(settings.Tools)
+	}}
 }
 
 // systemPromptFromDefs returns the system instruction that tells the model
@@ -3475,4 +3848,9 @@ func systemPrompt(ctx context.Context, tr tools.ToolRegistry) string {
 // run generation resolves its registry. An empty list leaves it unrestricted.
 func WithAllowedToolNames(names []string) LoopOption {
 	return func(c *loopConfig) { c.allowedToolNames = append([]string(nil), names...) }
+}
+
+// WithPreferredTools prioritizes existing tools when disclosure slots are limited.
+func WithPreferredTools(names []string) LoopOption {
+	return func(c *loopConfig) { c.preferredTools = slices.Clone(names) }
 }

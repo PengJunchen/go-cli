@@ -38,6 +38,7 @@ var planModeReadOnlyToolNames = map[string]struct{}{
 	"tool_search": {}, "ask_user": {},
 	"goal_get": {}, "goal_list": {}, "task_get": {}, "task_list": {},
 	"enter_plan_mode": {}, "exit_plan_mode": {},
+	tools.HistoryResultToolName: {},
 }
 
 // DefaultPlanModeController is a thread-safe PlanModeController backed by a

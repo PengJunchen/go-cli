@@ -51,6 +51,9 @@ type TurnItem struct {
 	ToolName     string `json:"tool_name,omitempty"`
 	ToolResult   string `json:"tool_result,omitempty"`
 	IsCompaction bool   `json:"is_compaction,omitempty"`
+	// ProviderToolInvokeReceipt marks a canonical receipt whose provider
+	// presentation uses the stable gateway name. Only token accounting uses it.
+	ProviderToolInvokeReceipt bool `json:"-"`
 	// EstimatedTokens is a legacy best-effort per-item cache used by incremental
 	// compaction strategies. Fresh public estimates bypass it, and UnifiedCompactor
 	// clears it on defensive durable-history copies before routing.

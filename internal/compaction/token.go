@@ -6,6 +6,8 @@ import (
 	"math"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/pengjunchen/go-cli/internal/capability"
 )
 
 // TokenEstimator estimates the token count of a piece of text. Estimators let
@@ -224,7 +226,11 @@ func estimateProviderVisibleItemTokens(item TurnItem, estimator TokenEstimator) 
 		}
 	}
 	addText(item.Role)
-	addText(item.ToolName)
+	if item.ProviderToolInvokeReceipt {
+		addText(capability.ToolInvokeName)
+	} else {
+		addText(item.ToolName)
+	}
 	addText(item.ToolCallID)
 
 	if item.ContentBlocks == nil {
@@ -251,8 +257,13 @@ func estimateProviderVisibleItemTokens(item TurnItem, estimator TokenEstimator) 
 
 	for _, call := range item.ToolCalls {
 		addText(call.ID)
-		addText(call.Name)
-		encoded, err := json.Marshal(call.Args)
+		name, args := call.Name, call.Args
+		if call.ViaToolInvoke {
+			name = capability.ToolInvokeName
+			args = capability.ToolInvokeArguments(call.Name, call.Args)
+		}
+		addText(name)
+		encoded, err := json.Marshal(args)
 		if err != nil {
 			// Request preparation reports this error before provider dispatch.
 			// A direct compaction estimate cannot represent an unserializable

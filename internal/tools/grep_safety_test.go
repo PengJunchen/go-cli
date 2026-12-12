@@ -83,19 +83,56 @@ func (c *cancelDuringWalkContext) Err() error {
 	}
 }
 
-func TestGrepPureGoScannerErrorDoesNotReturnPartialSuccess(t *testing.T) {
+func TestGrepPureGoFileLineLimitDoesNotReturnPartialSuccess(t *testing.T) {
 	dir := t.TempDir()
-	content := append([]byte("needle first\n"), bytes.Repeat([]byte("x"), 1024*1024+1)...)
-	content = append(content, '\n')
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "large.txt"), content, 0o600))
+	file := filepath.Join(dir, "large.txt")
 	tool := NewGrepTool(WithGrepWorkdir(dir), WithForcePureGo(true))
+	call := ToolCall{Args: map[string]any{"pattern": "needle", "path": file}}
+	writeLine := func(size int) {
+		t.Helper()
+		content := append([]byte("needle first\n"), bytes.Repeat([]byte("x"), size)...)
+		content = append(content, '\n')
+		require.NoError(t, os.WriteFile(file, content, 0o600))
+	}
 
-	result, err := tool.Execute(context.Background(), ToolCall{Args: map[string]any{"pattern": "needle"}})
-	require.Error(t, err)
+	writeLine(1024*1024 - 1)
+	result, err := tool.Execute(context.Background(), call)
+	require.NoError(t, err)
+	require.Contains(t, result.Output, "large.txt:1:needle first")
+	require.Equal(t, false, result.Metadata["truncated"])
+
+	writeLine(1024 * 1024)
+	result, err = tool.Execute(context.Background(), call)
 	require.ErrorIs(t, err, errGrepCaptureLimit)
 	if result != nil {
 		require.Empty(t, result.Output)
 	}
+}
+
+func TestGrepPureGoDirectoryReportsLongLinesAndSearchesOtherFiles(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "nested")
+	require.NoError(t, os.Mkdir(nested, 0o700))
+	longLine := bytes.Repeat([]byte("x"), 1024*1024+1)
+	for _, root := range []string{dir, nested} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, "large.txt"), longLine, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "small.txt"), []byte("needle short\n"), 0o600))
+	}
+	tool := NewGrepTool(WithGrepWorkdir(dir), WithForcePureGo(true))
+
+	result, err := tool.Execute(context.Background(), ToolCall{Args: map[string]any{"pattern": "needle"}})
+	require.NoError(t, err)
+	require.Equal(t, 2, result.Metadata["matches"])
+	require.Equal(t, true, result.Metadata["truncated"])
+	require.Contains(t, result.Output, filepath.Join(dir, "small.txt")+":1:needle short")
+	require.Contains(t, result.Output, filepath.Join(nested, "small.txt")+":1:needle short")
+	require.Contains(t, result.Output, "1 MiB line limit")
+
+	result, err = tool.Execute(context.Background(), ToolCall{Args: map[string]any{"pattern": "absent"}})
+	require.NoError(t, err)
+	require.Equal(t, 0, result.Metadata["matches"])
+	require.Equal(t, true, result.Metadata["truncated"])
+	require.Contains(t, result.Output, "1 MiB line limit")
 }
 
 func TestGrepPureGoDoesNotReadNestedSymlinkOutsideWhitelist(t *testing.T) {

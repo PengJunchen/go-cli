@@ -853,6 +853,9 @@ func (p *preparedInvocation) observeToolSearchPromotion(ctx context.Context, obs
 	if observer == nil || capture == nil || !capture.recorded || dispatchErr != nil || result == nil || result.IsError || ctx == nil || ctx.Err() != nil {
 		return
 	}
+	if capture.stableOutput != "" && result.Output != capture.stableOutput {
+		return // a rewritten receipt no longer proves delivery of these schemas
+	}
 	if p.completionProof != CompletionInlinePipelineJoined {
 		return
 	}
@@ -1051,6 +1054,7 @@ func (p *preparedInvocation) commitAndInvoke(ctx context.Context) (*ToolResult, 
 	executeCtx = withPreparedBashInvocation(executeCtx, p)
 	executeCtx = withPreparedEditInvocation(executeCtx, p)
 	executeCtx = withPreparedReadInvocation(executeCtx, p)
+	executeCtx = withPreparedProcessSessionReadInvocation(executeCtx, p)
 	if p.completionProof == CompletionOwnedProcessGroupJoined || p.completionProof == completionScopedSearchJoined || p.completionProof == completionLocalProcessOrPrestartNoProcessJoined {
 		executeCtx = withPreparedCompletionReporter(executeCtx, func(proof PreparedCompletionProof, done <-chan struct{}) {
 			p.completion.attach(proof, done)

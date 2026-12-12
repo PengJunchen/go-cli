@@ -22,6 +22,12 @@ const (
 	// EventKindAssistantGenerationFinished closes the matching guarded assistant
 	// response operation, regardless of whether it succeeded, failed, or canceled.
 	EventKindAssistantGenerationFinished = "assistant_generation_finished"
+	// EventKindToolRouteRejected records a model reply whose tool calls were
+	// discarded before dispatch. It carries provider usage and no call payload.
+	EventKindToolRouteRejected = "tool_route_rejected"
+	// EventKindVerificationRejected records a replaced final reply and its
+	// provider usage without publishing the candidate content.
+	EventKindVerificationRejected = "verification_rejected"
 )
 
 // AgentMessage is a single message exchanged within a conversation.
@@ -71,6 +77,18 @@ type AgentTool struct {
 	Description string
 }
 
+// VerificationStatus reports the runtime-observed checks for a final message.
+type VerificationStatus string
+
+const (
+	// VerificationPassed means every observed check passed against current work.
+	VerificationPassed VerificationStatus = "passed"
+	// VerificationFailed means at least one observed check still has a nonzero exit.
+	VerificationFailed VerificationStatus = "failed"
+	// VerificationUnknown means an observed check has no confirmed current result.
+	VerificationUnknown VerificationStatus = "unknown"
+)
+
 // AgentEvent is a discrete event emitted by an agent while it is running.
 // Consumers (e.g. the TUI or a test harness) stream these from an EventStream.
 type AgentEvent struct {
@@ -93,9 +111,8 @@ type AgentEvent struct {
 	// Stream identifies the output source for "tool_output" events:
 	// "stdout" or "stderr". Empty for other event kinds.
 	Stream string `json:"stream,omitempty"`
-	// Usage carries the API-reported token consumption for "message"
-	// events. It is nil for all other event kinds and for "message"
-	// events when the provider did not return usage data.
+	// Usage carries the API-reported token consumption for completed messages
+	// and rejected replies. It is nil when the provider did not report usage.
 	Usage *llm.Usage `json:"usage,omitempty"`
 	// ToolCalls carries the tool invocations requested by the assistant
 	// for "message" events. It is nil for events with no tool calls.
@@ -112,6 +129,9 @@ type AgentEvent struct {
 	AssistantTranscriptOrdinal *uint64 `json:"assistant_transcript_ordinal,omitempty"`
 	// ReceiptOutcome carries the exact typed tool receipt outcome when present.
 	ReceiptOutcome string `json:"receipt_outcome,omitempty"`
+	// VerificationStatus describes observed verification on a final message or
+	// the status that prevented accepting a rejected reply.
+	VerificationStatus VerificationStatus `json:"verification_status,omitempty"`
 	// SourceTruncated reports a source truncation fact when structured metadata provides one.
 	SourceTruncated *bool `json:"source_truncated,omitempty"`
 	// ReceiptOutputTruncated is true when the host clips receipt text, whether

@@ -521,7 +521,7 @@ func TestLoopOwnsTypedOverflowRecoveryAfterCompactionAndBeforeCandidateDispatch(
 	events := &collectingEventStream{}
 	result, err := loop.RunCanonical(context.Background(), Submission{
 		Content: input,
-		History: []AgentMessage{{Role: string(llm.RoleUser), Content: "prior context to compact"}},
+		History: []AgentMessage{{Role: string(llm.RoleUser), Content: strings.Repeat("prior context to compact ", 100)}},
 	}, events)
 	require.NoError(t, err)
 	require.NotEmpty(t, result.Transcript)

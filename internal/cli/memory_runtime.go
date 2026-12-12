@@ -42,7 +42,7 @@ func (s *assembleState) assembleMemorySupport() {
 	// Child task text is neither extraction input nor an implicit channel for
 	// the parent's current turn. Both child context modes use their explicit
 	// task/reference contract instead of the parent's automatic memory state.
-	if s.ac.parentPlanCtrl != nil || s.ac.parentRegistryCurrent != nil {
+	if s.ac.managedChild || s.ac.parentPlanCtrl != nil || s.ac.parentRegistryCurrent != nil {
 		return
 	}
 	enabled := s.rc != nil && s.rc.Memory.AutomaticEnabled()

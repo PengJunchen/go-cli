@@ -42,7 +42,7 @@ func NewOwnedMCPDiscoveryTool(controller MCPDiscoveryController) *MCPDiscoveryTo
 
 func (*MCPDiscoveryTool) Name() string { return "mcp_discover" }
 func (*MCPDiscoveryTool) Description() string {
-	return "Activate one configured MCP server by setting server, exposing its tool schemas for the next model request. Use mcp_list for local metadata without connecting. Calls to discovered tools still require normal approval."
+	return "Activate one configured MCP server by setting server so its tools can be discovered. Use mcp_list for local metadata without connecting. Calls to discovered tools still require normal approval."
 }
 func (*MCPDiscoveryTool) Parameters() any {
 	return map[string]any{"type": "object", "properties": map[string]any{"server": map[string]any{"type": "string"}, "query": map[string]any{"type": "string"}}, "additionalProperties": false}

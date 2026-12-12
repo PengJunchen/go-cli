@@ -243,6 +243,7 @@ func (t *StreamingBashToolImpl) ExecuteStreaming(ctx context.Context, call ToolC
 		return readPipe(reader, stream, sink, call.ID, capture)
 	})
 	reportPreparedLocalProcessCompletion(ctx, lifecycle)
+	reportLocalBashCompletion(ctx, call.ID, command, workDir, lifecycle)
 	ms := time.Since(start).Milliseconds()
 	output, truncated := capture.output()
 	metadata := map[string]any{
@@ -341,23 +342,29 @@ func (t *StreamingBashToolImpl) ExecuteStreaming(ctx context.Context, call ToolC
 // The returned bool reports whether the pipe was drained to EOF.
 func readPipe(pipe io.Reader, stream string, sink StreamSink, toolCallID string, capture *streamingBashOutputCapture) (bool, error) {
 	reader := bufio.NewReaderSize(pipe, 64*1024)
-	stopCapturing := false
 	lineBytes := 0
 	for {
 		source, readErr := reader.ReadSlice('\n')
-		if !stopCapturing && len(source) > 0 {
+		if len(source) > 0 {
 			captured, newlyTruncated := capture.addSourceBytes(stream, source)
-			if captured {
-				lineBytes += len(source)
-			} else {
-				stopCapturing = true
-				lineBytes = 0
-			}
 			if newlyTruncated {
 				sendTruncationMarker(sink, toolCallID, stream)
 			}
+			if captured {
+				lineBytes += len(source)
+			} else {
+				lineBytes = 0
+				// Once the shared cap is exhausted, framing more lines
+				// delays EOF with no benefit. The process owner has a
+				// bounded wait for the readers after the leader exits.
+				if readErr == nil || readErr == bufio.ErrBufferFull {
+					if readErr = drainBashOutput(reader); readErr == nil {
+						return true, nil
+					}
+				}
+			}
 		}
-		if readErr != bufio.ErrBufferFull && !stopCapturing && lineBytes > 0 {
+		if readErr != bufio.ErrBufferFull && lineBytes > 0 {
 			if sink != nil {
 				_ = sink.Send(capture.sourceLine(stream, lineBytes), toolCallID, stream) //nolint:errcheck // best-effort streaming
 			}
@@ -372,14 +379,27 @@ func readPipe(pipe io.Reader, stream string, sink StreamSink, toolCallID string,
 			if capture.markTruncated() {
 				sendTruncationMarker(sink, toolCallID, stream)
 			}
-			_, drainErr := io.Copy(io.Discard, reader)
 			readerErr := fmt.Errorf("bash: %s output reader: %w", stream, readErr)
-			if drainErr != nil {
+			if drainErr := drainBashOutput(reader); drainErr != nil {
 				readerErr = errors.Join(readerErr, fmt.Errorf("bash: %s output drain: %w", stream, drainErr))
 				return false, readerErr
 			}
 			return true, readerErr
 		}
+	}
+}
+
+// Peek observes a saved read error before trying to fill the buffer again.
+// Discard only bytes already available so it cannot overwrite that error.
+func drainBashOutput(reader *bufio.Reader) error {
+	for {
+		if _, err := reader.Peek(1); err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		_, _ = reader.Discard(reader.Buffered())
 	}
 }
 

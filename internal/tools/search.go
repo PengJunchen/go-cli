@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pengjunchen/go-cli/internal/tracing"
 )
@@ -78,6 +80,19 @@ type ToolSearchPromotionObserver func(ToolSearchPromotion) string
 
 type toolSearchPromotionObserverKey struct{}
 type toolSearchResultCaptureKey struct{}
+type toolSearchCatalogKey struct{}
+
+type toolSearchCatalog struct {
+	definitions []ToolDefinition
+	version     int
+	versioned   bool
+}
+
+// WithToolSearchCatalog attaches the catalog selected by the host for a model
+// request. Search and ranking use this snapshot without widening the run's scope.
+func WithToolSearchCatalog(ctx context.Context, definitions []ToolDefinition, version int, versioned bool) context.Context {
+	return context.WithValue(ctx, toolSearchCatalogKey{}, toolSearchCatalog{definitions: definitions, version: version, versioned: versioned})
+}
 
 type toolSearchResultCapture struct {
 	callID            string
@@ -85,6 +100,7 @@ type toolSearchResultCapture struct {
 	registryVersioned bool
 	query             string
 	matchedNames      []string
+	stableOutput      string
 	recorded          bool
 }
 
@@ -106,7 +122,7 @@ func withToolSearchResultCapture(ctx context.Context, capture *toolSearchResultC
 	return context.WithValue(ctx, toolSearchResultCaptureKey{}, capture)
 }
 
-func recordToolSearchResults(ctx context.Context, callID string, registry ToolRegistry, query string, matchedNames []string) {
+func recordToolSearchResults(ctx context.Context, callID string, registry ToolRegistry, query string, matchedNames []string, stableOutput string) {
 	if ctx == nil {
 		return
 	}
@@ -119,7 +135,11 @@ func recordToolSearchResults(ctx context.Context, callID string, registry ToolRe
 		matchedNames = matchedNames[:toolSearchPromotionMatchLimit]
 	}
 	capture.matchedNames = append([]string(nil), matchedNames...)
-	if versioned, ok := registry.(interface{ Version() int }); ok {
+	capture.stableOutput = stableOutput
+	if catalog, ok := ctx.Value(toolSearchCatalogKey{}).(toolSearchCatalog); ok {
+		capture.registryVersion = catalog.version
+		capture.registryVersioned = catalog.versioned
+	} else if versioned, ok := registry.(interface{ Version() int }); ok {
 		capture.registryVersion = versioned.Version()
 		capture.registryVersioned = true
 	}
@@ -162,6 +182,7 @@ func (*ToolSearchTool) Parameters() any {
 type searchResult struct {
 	Name        string
 	Description string
+	definition  ToolDefinition
 }
 
 // Execute searches the underlying registry for tools whose name or
@@ -202,7 +223,7 @@ func (t *ToolSearchTool) Execute(ctx context.Context, call ToolCall) (*ToolResul
 		}
 	}
 
-	defs, err := t.reg.List(ctx)
+	defs, err := t.catalogDefinitions(ctx)
 	if err != nil {
 		span.SetAttributes(tracing.Attribute{Key: "success", Value: false})
 		logger.Error("tool_search.list_failed", "tool", "tool_search", "err", err)
@@ -223,7 +244,7 @@ func (t *ToolSearchTool) Execute(ctx context.Context, call ToolCall) (*ToolResul
 		if explicitCategory && categorizeTool(def) != category {
 			continue
 		}
-		results = append(results, searchResult{Name: def.Name(), Description: def.Description()})
+		results = append(results, searchResult{Name: def.Name(), Description: def.Description(), definition: def})
 	}
 
 	// Deterministic ordering: sort by name, then by description.
@@ -233,14 +254,6 @@ func (t *ToolSearchTool) Execute(ctx context.Context, call ToolCall) (*ToolResul
 		}
 		return results[i].Description < results[j].Description
 	})
-
-	var sb strings.Builder
-	for _, r := range results {
-		sb.WriteString(r.Name)
-		sb.WriteString("\t")
-		sb.WriteString(r.Description)
-		sb.WriteString("\n")
-	}
 
 	span.SetAttributes(
 		tracing.Attribute{Key: "query", Value: query},
@@ -254,11 +267,27 @@ func (t *ToolSearchTool) Execute(ctx context.Context, call ToolCall) (*ToolResul
 		"category", string(category),
 		"matches", len(results),
 		"duration_ms", time.Since(start).Milliseconds())
+	if scope, _ := ctx.Value(stableToolSearchKey{}).(stableToolSearchScope); scope.registry != nil {
+		output, names, err := stableToolSearchResult(query, results)
+		if err != nil {
+			return nil, fmt.Errorf("tool_search: encode tool schemas: %w", err)
+		}
+		if err := scope.checkCatalog(ctx); err != nil {
+			return nil, err
+		}
+		recordToolSearchResults(ctx, call.ID, t.reg, query, names, output)
+		return &ToolResult{Output: output, Metadata: map[string]any{"query": query, "category": string(category), "matches": len(names)}}, nil
+	}
+	var sb strings.Builder
 	matchedNames := make([]string, len(results))
 	for index, result := range results {
+		sb.WriteString(result.Name)
+		sb.WriteString("\t")
+		sb.WriteString(result.Description)
+		sb.WriteString("\n")
 		matchedNames[index] = result.Name
 	}
-	recordToolSearchResults(ctx, call.ID, t.reg, query, matchedNames)
+	recordToolSearchResults(ctx, call.ID, t.reg, query, matchedNames, "")
 
 	return &ToolResult{
 		Output:   strings.TrimSuffix(sb.String(), "\n"),
@@ -350,10 +379,7 @@ func queryNamesTool(query, name string) bool {
 	if name == "" {
 		return false
 	}
-	identifiers := strings.FieldsFunc(query, func(r rune) bool {
-		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-')
-	})
-	for _, identifier := range identifiers {
+	for identifier := range toolQueryIdentifiers(query) {
 		if identifier == name {
 			return true
 		}
@@ -361,10 +387,173 @@ func queryNamesTool(query, name string) bool {
 	return false
 }
 
+func toolQueryIdentifiers(query string) iter.Seq[string] {
+	return strings.FieldsFuncSeq(query, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-')
+	})
+}
+
+// ToolSearchWindowQuery reuses the first request's ranking query for weak
+// follow-ups. Only the protected stock selector may use prior input this way.
+// Its catalog is the current request's scoped snapshot; the returned text is
+// for ranking and conveys no dispatch authority or search promotions.
+func ToolSearchWindowQuery(ctx context.Context, ranker TopToolsProvider, prior []string, anchor, current string) string {
+	view, ok := ranker.(interface {
+		preparedToolCore() *preparedToolDefinition
+	})
+	if !ok || (len(prior) == 0 && anchor == "") || len(current) > MaxToolWindowInputBytes || strings.TrimSpace(current) == "" {
+		return current
+	}
+	core := view.preparedToolCore()
+	if core == nil || core.pin.identity.RegistrationSource() != RegistrationSourceTrustedControl || core.pin.registryGeneration == 0 {
+		return current
+	}
+	search, ok := core.def.(*ToolSearchTool)
+	catalog, scoped := ctx.Value(toolSearchCatalogKey{}).(toolSearchCatalog)
+	if !ok || search == nil || search.reg == nil || !scoped || !synchronousToolSearchRegistry(search.reg) {
+		return current
+	}
+	if !isWeakToolFollowUp(current) {
+		return normalizeToolWindowQuery(current, catalog.definitions)
+	}
+	for index := len(prior) - 1; index >= 0; index-- {
+		if text := prior[index]; !isWeakToolFollowUp(text) && !unavailableNamedToolIntent(text, catalog.definitions) {
+			return normalizeToolWindowQuery(text, catalog.definitions)
+		}
+	}
+	if anchor != "" && !unavailableNamedToolIntent(anchor, catalog.definitions) {
+		return anchor
+	}
+	return current
+}
+
+// MaxToolWindowInputBytes limits one input for window reuse. Oversized
+// current requests still go through ordinary tool ranking.
+const MaxToolWindowInputBytes = 32 * 1024
+
+// A standalone compound name after "use" can refer to a tool from a prior
+// scope. A missing tool gives the follow-up no reusable ranking intent.
+func unavailableNamedToolIntent(text string, catalog []ToolDefinition) bool {
+	name, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(text)), "use ")
+	name = strings.Trim(strings.TrimSpace(name), "\x60.!?")
+	if !ok || !strings.ContainsAny(name, "_-") || !queryNamesTool(name, name) {
+		return false
+	}
+	for _, definition := range catalog {
+		if definition != nil && strings.EqualFold(definition.Name(), name) {
+			return false
+		}
+	}
+	return true
+}
+
+// Normal ranking receives complete natural-language requests unchanged. This
+// fallback repairs one punctuation-marked word or an unsegmented non-Latin
+// run when exactly one current description supports the spelling.
+func normalizeToolWindowQuery(query string, catalog []ToolDefinition) string {
+	text := strings.ToLower(strings.TrimSpace(query))
+	term := strings.TrimFunc(text, unicode.IsPunct)
+	if len(term) < 4 || len(term) > 96 || strings.ContainsFunc(term, func(r rune) bool { return !unicode.IsLetter(r) }) {
+		return query
+	}
+	var forms []string
+	if term != text {
+		forms = append(forms, term)
+	}
+	if !strings.ContainsFunc(term, func(r rune) bool { return unicode.Is(unicode.Latin, r) }) {
+		const phraseWidth = 4
+		chars := []rune(term)
+		for i := phraseWidth; i <= len(chars); i++ {
+			forms = append(forms, string(chars[i-phraseWidth:i]))
+		}
+	}
+	if len(forms) == 0 {
+		return query
+	}
+	var match string
+	for _, definition := range catalog {
+		if definition == nil || definition.Name() == "tool_search" {
+			continue
+		}
+		summary := definition.Description()
+		summary, _, _ = strings.Cut(summary[:min(512, len(summary))], "\n")
+		summary = strings.ToLower(summary)
+		if strings.Contains(summary, text) {
+			return query
+		}
+		for _, form := range forms {
+			if strings.Contains(summary, form) {
+				if match != "" {
+					return query
+				}
+				match = definition.Name()
+				break
+			}
+		}
+	}
+	if match != "" {
+		return query + "\n" + match
+	}
+	return query
+}
+
+// isWeakToolFollowUp requires a continuation action and otherwise only accepts
+// words that refer back to the existing work. Unfamiliar text keeps its own
+// ordinary ranking, including requests with an explicit tool or new action.
+func isWeakToolFollowUp(text string) bool {
+	if len(text) > 256 || strings.ContainsAny(text, "`_-/") {
+		return false
+	}
+	continues := false
+	words := strings.FieldsFuncSeq(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+	for word := range words {
+		switch word {
+		case "continue", "proceed", "resume", "keep", "finish", "complete", "working", "go", "going", "do":
+			continues = true
+		case "please", "can", "could", "you", "me", "with", "on", "and", "the", "this", "that", "it",
+			"same", "current", "task", "goal", "approach", "job", "thread", "next", "report", "back",
+			"tell", "what", "found", "thanks", "thank", "still", "read", "following":
+		default:
+			valid, follows := weakChineseToolFollowUp(word)
+			if !valid {
+				return false
+			}
+			continues = continues || follows
+		}
+	}
+	return continues
+}
+
+func weakChineseToolFollowUp(word string) (valid, follows bool) {
+	for word != "" {
+		if rest, ok := strings.CutPrefix(word, "继续"); ok {
+			word, follows = rest, true
+			continue
+		}
+		if rest, ok := strings.CutPrefix(word, "接着"); ok {
+			word, follows = rest, true
+			continue
+		}
+		var consumed bool
+		for _, part := range []string{"完成", "处理", "当前", "这个", "那个", "任务", "目标", "一下", "请", "先", "把", "它", "做", "完"} {
+			if rest, ok := strings.CutPrefix(word, part); ok {
+				word, consumed = rest, true
+				break
+			}
+		}
+		if !consumed {
+			return false, false
+		}
+	}
+	return true, follows
+}
+
 // TopTools returns the top-K tools ranked by Score against the query.
 // When query is empty, returns the first K tools unsorted.
 func (t *ToolSearchTool) TopTools(ctx context.Context, query string, k int) ([]ToolDefinition, error) {
-	defs, err := t.reg.List(ctx)
+	defs, err := t.catalogDefinitions(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -395,6 +584,13 @@ func (t *ToolSearchTool) TopTools(ctx context.Context, query string, k int) ([]T
 		out[i] = scoredItems[i].def
 	}
 	return out, nil
+}
+
+func (t *ToolSearchTool) catalogDefinitions(ctx context.Context) ([]ToolDefinition, error) {
+	if catalog, ok := ctx.Value(toolSearchCatalogKey{}).(toolSearchCatalog); ok {
+		return catalog.definitions, nil
+	}
+	return t.reg.List(ctx)
 }
 
 // getStringArg returns the string value of Args[key], or "" when absent or not

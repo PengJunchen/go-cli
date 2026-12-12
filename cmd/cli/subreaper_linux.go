@@ -354,6 +354,11 @@ func spawnSubreaperInner(parent subreaperProcessIdentity, executable string) (in
 	signals := make(chan os.Signal, 16)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
+	// A process-session release must reach the actual CLI without being
+	// treated as an interruption of the private bootstrap.
+	releaseSignals := make(chan os.Signal, 1)
+	signal.Notify(releaseSignals, syscall.SIGUSR1)
+	defer signal.Stop(releaseSignals)
 	if err := command.Start(); err != nil {
 		return 0, fmt.Errorf("start actual CLI: %w", err)
 	}
@@ -389,6 +394,7 @@ func spawnSubreaperInner(parent subreaperProcessIdentity, executable string) (in
 	defer ticker.Stop()
 	var supervisorErr error
 	for {
+		var received os.Signal
 		select {
 		case waitErr := <-waited:
 			// No numeric PID blacklist remains after Wait; adopted identities
@@ -398,18 +404,20 @@ func spawnSubreaperInner(parent subreaperProcessIdentity, executable string) (in
 				return 0, errors.Join(supervisorErr, drainErr)
 			}
 			return subreaperActualExitCode(waitErr), nil
-		case received := <-signals:
-			if actualExited.Load() {
-				continue
-			}
-			if sig, ok := received.(syscall.Signal); ok {
-				if err := unix.PidfdSendSignal(pidFD, unix.Signal(sig), nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
-					supervisorErr = errors.Join(supervisorErr, fmt.Errorf("forward actual CLI signal: %w", err))
-				}
-			}
+		case received = <-signals:
+		case received = <-releaseSignals:
 		case <-ticker.C:
 			if err := reapSubreaperZombies(&actual); err != nil {
 				supervisorErr = errors.Join(supervisorErr, err)
+			}
+			continue
+		}
+		if actualExited.Load() {
+			continue
+		}
+		if sig, ok := received.(syscall.Signal); ok {
+			if err := unix.PidfdSendSignal(pidFD, unix.Signal(sig), nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+				supervisorErr = errors.Join(supervisorErr, fmt.Errorf("forward actual CLI signal: %w", err))
 			}
 		}
 	}

@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 var (
@@ -150,8 +152,8 @@ func OptionFromGenerationOptions(options GenerationOptions) (Option, error) {
 }
 
 func cloneJSONValue(value any) (any, error) {
-	if value == nil {
-		return nil, nil
+	if cloned, ok := cloneCommonJSON(value, 32); ok {
+		return cloned, nil
 	}
 	encoded, err := json.Marshal(value)
 	if err != nil {
@@ -164,6 +166,71 @@ func cloneJSONValue(value any) (any, error) {
 		return nil, err
 	}
 	return cloned, nil
+}
+
+// Clone the ordinary schema and tool argument shapes without building
+// intermediate JSON. Unusual types, malformed strings and deep or cyclic
+// graphs use the standard encoder's normalization and error semantics.
+func cloneCommonJSON(value any, remainingDepth int) (any, bool) {
+	if remainingDepth == 0 {
+		return nil, false
+	}
+	switch value := value.(type) {
+	case nil, bool:
+		return value, true
+	case string:
+		return value, utf8.ValidString(value)
+	case int:
+		return json.Number(strconv.Itoa(value)), true
+	case int64:
+		return json.Number(strconv.FormatInt(value, 10)), true
+	case json.Number:
+		if value == "" {
+			return json.Number("0"), true
+		}
+		last := value[len(value)-1]
+		return value, last >= '0' && last <= '9' && (value[0] == '-' || value[0] >= '0' && value[0] <= '9') && json.Valid([]byte(value))
+	case []string:
+		if value == nil {
+			return nil, true
+		}
+		copy := make([]any, len(value))
+		for i, child := range value {
+			if !utf8.ValidString(child) {
+				return nil, false
+			}
+			copy[i] = child
+		}
+		return copy, true
+	case []any:
+		if value == nil {
+			return nil, true
+		}
+		copy := make([]any, len(value))
+		for i, child := range value {
+			cloned, ok := cloneCommonJSON(child, remainingDepth-1)
+			if !ok {
+				return nil, false
+			}
+			copy[i] = cloned
+		}
+		return copy, true
+	case map[string]any:
+		if value == nil {
+			return nil, true
+		}
+		copy := make(map[string]any, len(value))
+		for key, child := range value {
+			cloned, ok := cloneCommonJSON(child, remainingDepth-1)
+			if !ok || !utf8.ValidString(key) {
+				return nil, false
+			}
+			copy[key] = cloned
+		}
+		return copy, true
+	default:
+		return nil, false
+	}
 }
 
 type preparedRequestPlanContextKey struct{}

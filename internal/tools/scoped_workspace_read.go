@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -24,6 +25,28 @@ type ScopedWorkspaceReadProof struct {
 
 type scopedWorkspaceReadProofState struct {
 	claimed atomic.Bool
+}
+
+// RegistrySupportsScopedWorkspaceReads checks whether the explicit tool set
+// consists of registrations eligible for scoped workspace read proofs. It is
+// a scheduling hint. Only an actual prepared invocation can issue a proof.
+func RegistrySupportsScopedWorkspaceReads(ctx context.Context, registry ToolRegistry, names []string, canonicalRoot string) bool {
+	provider, ok := registry.(registrationSnapshotProvider)
+	if !ok || len(names) == 0 || registryHasOpaqueLegacyWrapper(registry) {
+		return false
+	}
+	for _, name := range names {
+		snapshot, err := provider.toolRegistrationSnapshot(ctx, name)
+		if err != nil || !snapshot.scopedReadProofEligible || snapshot.canonicalWorkspaceRoot != canonicalRoot ||
+			!canonicalWorkspaceReadRoots(canonicalRoot, snapshot.workspaceReadWhitelist) {
+			return false
+		}
+		stages := snapshot.pipeline.stages
+		if len(stages.ExecutionWrappers) > 0 && !stages.SynchronousExecutionWrappers {
+			return false
+		}
+	}
+	return true
 }
 
 // ScopedWorkspaceReadProofFor issues a proof only for an actual private

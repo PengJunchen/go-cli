@@ -315,6 +315,9 @@ func (r *DefaultToolRegistry) RegisterTrustedControl(ctx context.Context, def To
 			completionProof = CompletionInlinePipelineJoined
 		}
 	}
+	if history, ok := def.(*HistoryResultTool); ok && history != nil {
+		completionProof = CompletionInlinePipelineJoined
+	}
 	return r.registerDefinitionWithCompletion(def, RegistrationSourceTrustedControl, newTrustedEffectSet(EffectControl), completionProof)
 }
 

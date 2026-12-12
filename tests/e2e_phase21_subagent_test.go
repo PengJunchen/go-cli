@@ -36,8 +36,17 @@ func TestET_subagent_system_prompt_contains_strategy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	registry := tools.NewDefaultToolRegistry()
+	require.NoError(t, registry.Register(ctx, tools.NewReadTool()))
+	readOnly, err := registry.List(ctx)
+	require.NoError(t, err)
+	dispatcher := core.NewDefaultSubagentDispatcher(&e2EFakeSubAgentFactory{})
+	require.NoError(t, registry.Register(ctx, core.NewSubagentTool(dispatcher)))
+	definitions, err := registry.List(ctx)
+	require.NoError(t, err)
+
 	builder := core.NewDefaultSystemPromptBuilder()
-	prompt := builder.Build(ctx, core.SystemPromptOptions{})
+	prompt := builder.Build(ctx, core.SystemPromptOptions{Tools: definitions})
 
 	assert.Contains(t, prompt, "Sub-Agent Delegation Strategy")
 	assert.Contains(t, prompt, "dispatch_subagent")
@@ -48,6 +57,15 @@ func TestET_subagent_system_prompt_contains_strategy(t *testing.T) {
 	assert.Contains(t, prompt, "Recursion constraints")
 	assert.Contains(t, prompt, "depth limit")
 	assert.Contains(t, prompt, "tool whitelist")
+
+	restrictedPrompt := builder.Build(ctx, core.SystemPromptOptions{Tools: readOnly})
+	assert.Contains(t, restrictedPrompt, "You have access to these tools: read.")
+	emptyPrompt := builder.Build(ctx, core.SystemPromptOptions{})
+	for _, withoutDelegation := range []string{restrictedPrompt, emptyPrompt} {
+		assert.NotContains(t, withoutDelegation, "Sub-Agent Delegation Strategy")
+		assert.NotContains(t, withoutDelegation, "dispatch_subagent")
+		assert.NotContains(t, withoutDelegation, "Recursion constraints")
+	}
 }
 
 // TestET_subagent_events_visible verifies that sub-agent events are forwarded
@@ -108,13 +126,6 @@ func TestET_subagent_depth_limit_exceeded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// Verify the system prompt includes the depth limit constraint.
-	builder := core.NewDefaultSystemPromptBuilder()
-	prompt := builder.Build(ctx, core.SystemPromptOptions{})
-	assert.Contains(t, prompt, "Recursion constraints")
-	assert.Contains(t, prompt, "depth limit")
-	assert.Contains(t, prompt, "3")
-
 	// Verify the real runner factory produces runners that enforce the
 	// defaultMaxSubAgentDepth (3) limit. We create a factory with a mock
 	// LLM and verify the runner is created and can run at depth 0.
@@ -122,7 +133,19 @@ func TestET_subagent_depth_limit_exceeded(t *testing.T) {
 		"D", "depth-test",
 		mock.ConversationTurn{AssistantContent: "ok"},
 	))
-	factory := core.NewRealSubAgentFactory(mockLLM, llm.NewProviderRegistry(), tools.NewDefaultToolRegistry())
+	registry := tools.NewDefaultToolRegistry()
+	factory := core.NewRealSubAgentFactory(mockLLM, llm.NewProviderRegistry(), registry)
+	dispatcher := core.NewDefaultSubagentDispatcher(factory)
+	require.NoError(t, registry.Register(ctx, core.NewSubagentTool(dispatcher)))
+	definitions, err := registry.List(ctx)
+	require.NoError(t, err)
+
+	// Verify the depth constraint in a prompt that can use the dispatcher.
+	builder := core.NewDefaultSystemPromptBuilder()
+	prompt := builder.Build(ctx, core.SystemPromptOptions{Tools: definitions})
+	assert.Contains(t, prompt, "Recursion constraints")
+	assert.Contains(t, prompt, "depth limit")
+	assert.Contains(t, prompt, "3")
 
 	// Create a sub-agent via the factory and run it at depth 0 (should succeed).
 	sub, err := factory.Create(ctx, "depth-test", core.SubAgentConfig{Name: "test", MaxTurns: 1})

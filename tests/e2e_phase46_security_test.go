@@ -580,8 +580,7 @@ func TestE2E_Phase46_StdioAdapterNormalDisconnect(t *testing.T) {
 //    MockLLMServer)
 // ---------------------------------------------------------------------------
 
-// countingRegistry wraps a ToolRegistry and counts List() calls so tests can
-// verify cache hit/miss behavior.
+// countingRegistry records catalog enumerations independently of schema reads.
 type countingRegistry struct {
 	inner     tools.ToolRegistry
 	listCount int
@@ -607,97 +606,91 @@ func (r *countingRegistry) Version() int {
 	return 0
 }
 
+type schemaCountingTool struct {
+	tools.ToolDefinition
+	parameterized tools.Parameterized
+	schemaReads   atomic.Int32
+}
+
+func (tool *schemaCountingTool) Parameters() any {
+	tool.schemaReads.Add(1)
+	return tool.parameterized.Parameters()
+}
+
 // TestE2E_Phase46_ToolDefinitionCacheHit verifies that the LoopAgent caches
 // tool definitions across Run calls and invalidates the cache when a new tool
-// is registered (registry version changes).
+// is registered, including when the model receives a subset of the catalog.
 func TestE2E_Phase46_ToolDefinitionCacheHit(t *testing.T) {
-	defer verify.AssertNoGoroutineLeak(t)()
+	for _, test := range []struct {
+		name      string
+		threshold int
+	}{
+		{name: "full"},
+		{name: "filtered", threshold: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			defer verify.AssertNoGoroutineLeak(t)()
+			ctx := t.Context()
+			reg := tools.NewDefaultToolRegistry()
+			countingReg := &countingRegistry{inner: reg}
+			register := func(definition tools.ToolDefinition) *schemaCountingTool {
+				parameterized, ok := definition.(tools.Parameterized)
+				require.True(t, ok)
+				tool := &schemaCountingTool{ToolDefinition: definition, parameterized: parameterized}
+				require.NoError(t, reg.Register(ctx, tool))
+				return tool
+			}
+			read := register(tools.NewReadTool())
+			register(tools.NewGrepTool())
+			register(tools.NewFindTool())
+			require.NoError(t, reg.Register(ctx, tools.NewToolSearchTool(countingReg)))
+			initialReads := read.schemaReads.Load()
+			mockLLM := mock.NewMockLLMServer(mock.NewConversationTemplate("phase46-cache", "cache test",
+				mock.ConversationTurn{AssistantContent: "first response"},
+				mock.ConversationTurn{AssistantContent: "second response"},
+				mock.ConversationTurn{AssistantContent: "third response"},
+			))
+			agent := core.NewLoopAgent(
+				core.WithLLM(mockLLM),
+				core.WithTools(countingReg),
+				core.WithSystemPrompt("You are a test assistant."),
+				core.WithMaxIterations(5),
+			).WithToolSearchThreshold(test.threshold)
+			run := func(query string, expectedLists int) {
+				_, err := agent.Run(ctx, core.Submission{Type: core.SubmissionUserMessage, Content: query})
+				require.NoError(t, err)
+				assert.Equal(t, expectedLists, countingReg.listCount, "one live catalog snapshot per run")
+			}
+			run("read", 1)
+			assert.Equal(t, initialReads+1, read.schemaReads.Load(), "cold cache reads a tool schema once")
+			run("read", 2)
+			assert.Equal(t, initialReads+1, read.schemaReads.Load(), "warm cache reuses the same schema")
+			ls := register(tools.NewLSTool())
+			lsRegistrationReads := ls.schemaReads.Load()
+			run("ls", 3)
+			assert.Equal(t, initialReads+2, read.schemaReads.Load(), "a new catalog revision rebuilds the cached schemas once")
+			assert.Equal(t, lsRegistrationReads+1, ls.schemaReads.Load(), "the new schema is built once")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Create a real tool registry with a few tools.
-	reg := tools.NewDefaultToolRegistry()
-	countingReg := &countingRegistry{inner: reg}
-
-	require.NoError(t, reg.Register(ctx, tools.NewReadTool()))
-	require.NoError(t, reg.Register(ctx, tools.NewGrepTool()))
-	require.NoError(t, reg.Register(ctx, tools.NewFindTool()))
-
-	// Create a MockLLMServer that returns simple text responses (no tool calls).
-	mockLLM := mock.NewMockLLMServer(mock.NewConversationTemplate("phase46-cache", "cache test",
-		mock.ConversationTurn{AssistantContent: "first response"},
-		mock.ConversationTurn{AssistantContent: "second response"},
-		mock.ConversationTurn{AssistantContent: "third response"},
-	))
-
-	// Create a LoopAgent with the registry and mock LLM. The custom system
-	// prompt keeps default prompt construction out of this cache-focused test.
-	agent := core.NewLoopAgent(
-		core.WithLLM(mockLLM),
-		core.WithTools(countingReg),
-		core.WithSystemPrompt("You are a test assistant."),
-		core.WithMaxIterations(5),
-	)
-
-	// First Run: the live tool snapshot and the cold model-definition cache
-	// each call List().
-	_, err := agent.Run(ctx, core.Submission{
-		Type:    core.SubmissionUserMessage,
-		Content: "first query",
-	})
-	require.NoError(t, err)
-
-	listCountAfterFirst := countingReg.listCount
-	assert.Equal(t, 2, listCountAfterFirst,
-		"first Run should list live tools and build model-facing definitions")
-
-	// Second Run: the live snapshot still calls List(), while the model-facing
-	// definitions come from the unchanged-version cache.
-	_, err = agent.Run(ctx, core.Submission{
-		Type:    core.SubmissionUserMessage,
-		Content: "second query",
-	})
-	require.NoError(t, err)
-
-	listCountAfterSecond := countingReg.listCount
-	assert.Equal(t, listCountAfterFirst+1, listCountAfterSecond,
-		"second Run should list live tools once and reuse cached model definitions")
-
-	// Register a new tool — this increments the registry version and should
-	// invalidate the cache.
-	require.NoError(t, reg.Register(ctx, tools.NewLSTool()))
-
-	// Third Run: the live snapshot and the version-invalidated model-definition
-	// cache each call List().
-	_, err = agent.Run(ctx, core.Submission{
-		Type:    core.SubmissionUserMessage,
-		Content: "third query",
-	})
-	require.NoError(t, err)
-
-	listCountAfterThird := countingReg.listCount
-	assert.Equal(t, listCountAfterSecond+2, listCountAfterThird,
-		"third Run should list live tools and rebuild model definitions after registry change")
-
-	callLog := mockLLM.CallLog()
-	require.Len(t, callLog, 3)
-	toolNamesFromCall := func(call mock.LLMCallRecord) []string {
-		var generationOptions llm.GenerationOptions
-		for _, option := range call.Options {
-			option(&generationOptions)
-		}
-
-		names := make([]string, 0, len(generationOptions.Tools))
-		for _, tool := range generationOptions.Tools {
-			names = append(names, tool.Name)
-		}
-		return names
+			callLog := mockLLM.CallLog()
+			require.Len(t, callLog, 3)
+			first, err := llm.MaterializeGenerationOptions(callLog[0].Options...)
+			require.NoError(t, err)
+			second, err := llm.MaterializeGenerationOptions(callLog[1].Options...)
+			require.NoError(t, err)
+			require.Equal(t, first.Tools, second.Tools, "a cache hit preserves the complete projected schemas")
+			third, err := llm.MaterializeGenerationOptions(callLog[2].Options...)
+			require.NoError(t, err)
+			var observedLS any
+			for _, tool := range third.Tools {
+				if tool.Name == "ls" {
+					observedLS = tool.Parameters
+				}
+			}
+			expected, err := llm.MaterializeGenerationOptions(llm.WithTools([]llm.ToolDefinition{{Name: "ls", Parameters: ls.parameterized.Parameters()}}))
+			require.NoError(t, err)
+			assert.Equal(t, expected.Tools[0].Parameters, observedLS, "a new registration supplies the schema sent to the model")
+		})
 	}
-	assert.NotContains(t, toolNamesFromCall(callLog[1]), "ls",
-		"second Run should retain the cached pre-registration tool definitions")
-	assert.Contains(t, toolNamesFromCall(callLog[2]), "ls",
-		"third Run should expose the newly registered tool to the model")
 }
 
 // ---------------------------------------------------------------------------

@@ -80,10 +80,51 @@ type timeoutModel struct {
 // Compile-time assertion that timeoutModel satisfies BaseChatModel.
 var _ BaseChatModel = (*timeoutModel)(nil)
 
+type localModelRequestTimeout struct{ cause error }
+
+func (e *localModelRequestTimeout) Error() string { return e.cause.Error() }
+func (e *localModelRequestTimeout) Unwrap() error { return e.cause }
+
+const maxModelTimeoutErrorDepth = 32
+
+// IsLocalModelRequestTimeout identifies the stock model middleware's own
+// request budget expiry. A transport, caller deadline, or combined failure
+// cannot independently attest this outcome.
+func IsLocalModelRequestTimeout(err error) bool {
+	for depth := 0; err != nil && depth < maxModelTimeoutErrorDepth; depth++ {
+		if outcome, ok := err.(interface{ OutcomeUnknown() bool }); ok && outcome.OutcomeUnknown() {
+			return false
+		}
+		if timeout, ok := err.(*localModelRequestTimeout); ok {
+			return timeout != nil && timeout.cause != nil
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
+// Only the deadline cause installed for this request or an unambiguous
+// cancellation can accompany a proven budget expiry. Leave independent,
+// joined and unknown failures intact.
+func modelRequestStoppedByBudget(err, budgetCause error) bool {
+	for depth := 0; err != nil && depth < maxModelTimeoutErrorDepth; depth++ {
+		if outcome, ok := err.(interface{ OutcomeUnknown() bool }); ok && outcome.OutcomeUnknown() {
+			return false
+		}
+		if err == budgetCause || err == context.Canceled || err == context.DeadlineExceeded {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
 // Generate wraps the context with totalTimeout before calling next. If the
 // context deadline is exceeded, a wrapped timeout error is returned.
 func (t *timeoutModel) Generate(ctx context.Context, msgs []Message, opts ...Option) (*Message, error) {
-	ctx, cancel := context.WithTimeout(ctx, t.totalTimeout)
+	parent := ctx
+	expired := &localModelRequestTimeout{cause: fmt.Errorf("timeout: generate exceeded %s: %w", t.totalTimeout, context.DeadlineExceeded)}
+	ctx, cancel := context.WithTimeoutCause(ctx, t.totalTimeout, expired)
 	defer cancel()
 
 	msg, err := t.next.Generate(ctx, msgs, opts...)
@@ -93,6 +134,9 @@ func (t *timeoutModel) Generate(ctx context.Context, msgs []Message, opts ...Opt
 			"status", "timeout",
 			"total", t.totalTimeout.String(),
 		)
+		if parent.Err() == nil && context.Cause(ctx) == expired && (err == nil || modelRequestStoppedByBudget(err, expired)) {
+			return nil, expired
+		}
 		return nil, fmt.Errorf("timeout: generate exceeded %s: %w", t.totalTimeout, ctx.Err())
 	}
 	return msg, err
@@ -104,17 +148,14 @@ func (t *timeoutModel) Generate(ctx context.Context, msgs []Message, opts ...Opt
 // are returned directly; mid-stream timeouts manifest as a closed output channel.
 func (t *timeoutModel) Stream(ctx context.Context, msgs []Message, opts ...Option) (<-chan MessageChunk, error) {
 	parentCtx := ctx
-	timeoutError := func(kind string) error {
-		if kind == "total" {
-			return fmt.Errorf("timeout: stream exceeded %s: %w", t.totalTimeout, context.DeadlineExceeded)
-		}
-		return fmt.Errorf("timeout: stream idle exceeded %s: %w", t.streamChunkTimeout, context.DeadlineExceeded)
-	}
+	totalErr := &localModelRequestTimeout{cause: fmt.Errorf("timeout: stream exceeded %s: %w", t.totalTimeout, context.DeadlineExceeded)}
+	budgetCause := NewLocalStreamAbortCause(totalErr)
 	budgetCtx, stopBudget := context.WithTimeoutCause(
 		parentCtx,
 		t.totalTimeout,
-		NewLocalStreamAbortCause(timeoutError("total")),
+		budgetCause,
 	)
+	ownBudgetExpired := func() bool { return parentCtx.Err() == nil && context.Cause(budgetCtx) == budgetCause }
 	streamCtx, cancel := context.WithCancelCause(budgetCtx)
 	attemptCause := func(fallback error) error {
 		if cause := context.Cause(streamCtx); cause != nil {
@@ -158,6 +199,9 @@ func (t *timeoutModel) Stream(ctx context.Context, msgs []Message, opts ...Optio
 			}
 			// If the setup failure caused this attempt cancellation, keep the
 			// original error as the primary returned error.
+		}
+		if firstCause == budgetCause && ownBudgetExpired() && modelRequestStoppedByBudget(failure, budgetCause) {
+			resultErr = &localModelRequestTimeout{cause: resultErr}
 		}
 		drainMessageChunks(source)
 		cancel(nil)
@@ -241,17 +285,26 @@ func (t *timeoutModel) Stream(ctx context.Context, msgs []Message, opts ...Optio
 					"status", "timeout",
 					"reason", "total",
 				)
-				fail(timeoutError("total"))
+				fail(totalErr)
 				return
 			case <-chunkTimer.C:
+				if callerCause := context.Cause(parentCtx); callerCause != nil {
+					fail(fmt.Errorf("timeout: stream canceled: %w", callerCause))
+					return
+				}
 				t.logger.Debug("middleware.timeout",
 					"op", "stream",
 					"status", "timeout",
 					"reason", "chunk_idle",
 				)
-				fail(timeoutError("idle"))
+				idleErr := fmt.Errorf("timeout: stream idle exceeded %s: %w", t.streamChunkTimeout, context.DeadlineExceeded)
+				fail(&localModelRequestTimeout{cause: idleErr})
 				return
 			case chunk, ok := <-ch:
+				if (!ok || chunk.Error != nil) && ownBudgetExpired() && (!ok || modelRequestStoppedByBudget(chunk.Error, budgetCause)) {
+					fail(totalErr)
+					return
+				}
 				if !ok {
 					if finalChunk == nil {
 						emitError(fmt.Errorf("timeout: stream closed without a final chunk"))
@@ -275,7 +328,7 @@ func (t *timeoutModel) Stream(ctx context.Context, msgs []Message, opts ...Optio
 							}
 							emitError(fmt.Errorf("timeout: stream canceled: %w", cause))
 						} else {
-							emitError(timeoutError("total"))
+							emitError(totalErr)
 						}
 					}
 					return
@@ -328,7 +381,7 @@ func (t *timeoutModel) Stream(ctx context.Context, msgs []Message, opts ...Optio
 						fail(fmt.Errorf("timeout: stream canceled: %w", cause))
 						return
 					}
-					fail(timeoutError("total"))
+					fail(totalErr)
 					return
 				}
 			}

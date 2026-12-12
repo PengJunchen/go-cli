@@ -12,17 +12,24 @@ import (
 type RegisterDefaultsOption func(*registerDefaultsConfig)
 
 type registerDefaultsConfig struct {
-	fileTracker      *FileTracker
-	diffGenerator    DiffGenerator
-	bashSandbox      BashSandbox
-	resourceLimits   ResourceLimits
-	gitTool          GitTool
-	processSessions  ProcessSessionOperations
-	builtinWhitelist map[string]bool
-	pathWhitelist    []string
-	canonicalRoot    string
-	bashTimeout      time.Duration
-	bashTimeoutSet   bool
+	fileTracker            *FileTracker
+	incrementalFileContext bool
+	diffGenerator          DiffGenerator
+	bashSandbox            BashSandbox
+	resourceLimits         ResourceLimits
+	gitTool                GitTool
+	processSessions        ProcessSessionOperations
+	builtinWhitelist       map[string]bool
+	pathWhitelist          []string
+	canonicalRoot          string
+	bashTimeout            time.Duration
+	bashTimeoutSet         bool
+}
+
+// WithRegisteredIncrementalFileContext enables run-local model projection
+// and version checks for the stock Read, Edit, and Write tools.
+func WithRegisteredIncrementalFileContext() RegisterDefaultsOption {
+	return func(c *registerDefaultsConfig) { c.incrementalFileContext = true }
 }
 
 // WithRegisteredFileTracker wires a FileTracker into the WriteTool and
@@ -129,6 +136,9 @@ func RegisterDefaults(ctx context.Context, reg ToolRegistry, opts ...RegisterDef
 	if len(cfg.pathWhitelist) > 0 {
 		writeOpts = append(writeOpts, WithWritePathWhitelist(cfg.pathWhitelist))
 	}
+	if cfg.incrementalFileContext {
+		writeOpts = append(writeOpts, func(tool *WriteTool) { tool.incrementalFileContext = true })
+	}
 
 	// Build ReadTool options.
 	readOpts := []ReadToolOption{}
@@ -139,6 +149,9 @@ func RegisterDefaults(ctx context.Context, reg ToolRegistry, opts ...RegisterDef
 	}
 	if cfg.canonicalRoot != "" {
 		readOpts = append(readOpts, withReadCanonicalWorkspaceRoot(cfg.canonicalRoot))
+	}
+	if cfg.incrementalFileContext {
+		readOpts = append(readOpts, func(tool *ReadTool) { tool.incrementalFileContext = true })
 	}
 
 	// Build EditFileTool options.
@@ -151,6 +164,9 @@ func RegisterDefaults(ctx context.Context, reg ToolRegistry, opts ...RegisterDef
 	}
 	if len(cfg.pathWhitelist) > 0 {
 		editOpts = append(editOpts, WithEditPathWhitelist(cfg.pathWhitelist))
+	}
+	if cfg.incrementalFileContext {
+		editOpts = append(editOpts, func(tool *EditFileTool) { tool.incrementalFileContext = true })
 	}
 
 	// Build BashTool options.

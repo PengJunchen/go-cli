@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -380,6 +381,9 @@ func mergeConfigs(base, over *Config) *Config {
 	*out = *base
 	if over != nil {
 		overlayValue(reflect.ValueOf(out).Elem(), reflect.ValueOf(over).Elem())
+		if over.Runtime.PreferredTools != nil {
+			out.Runtime.PreferredTools = slices.Clone(over.Runtime.PreferredTools)
+		}
 	}
 	mergeSampling(out, base, over)
 	mergeAgentMultimodalReserve(out, base, over)

@@ -31,6 +31,27 @@ func newTestProcessSessionManager(ownerCtx context.Context, t *testing.T, maxOut
 	return manager
 }
 
+func TestProcessSessionLocalPromptGuidelinesRequireSupportedPlatform(t *testing.T) {
+	ctx := t.Context()
+	tool := NewProcessSessionTool(newTestProcessSessionManager(ctx, t, 4096))
+	registry := NewDefaultToolRegistry()
+	require.NoError(t, registry.Register(ctx, tool))
+	definition, err := registry.Get(ctx, ProcessSessionToolName)
+	require.NoError(t, err)
+	guideliner, ok := definition.(PromptGuideliner)
+	require.True(t, ok)
+	if ownedCommandPlatformSupported() {
+		require.Contains(t, strings.Join(guideliner.PromptGuidelines(), "\n"), "process_session start for cold builds")
+		return
+	}
+
+	_, err = tool.Execute(ctx, ToolCall{Name: ProcessSessionToolName, Args: map[string]any{
+		"operation": ProcessSessionOperationStart, "command": "true",
+	}})
+	require.ErrorIs(t, err, ErrProcessSessionsUnsupported)
+	require.Empty(t, guideliner.PromptGuidelines())
+}
+
 func TestProcessSessionToolStartReadStatusStopOwnsProcessAfterToolContextReturns(t *testing.T) {
 	defer verify.AssertNoGoroutineLeak(t)()
 	ownerCtx, cancelOwner := context.WithCancel(context.Background())
@@ -77,6 +98,217 @@ func TestProcessSessionToolStartReadStatusStopOwnsProcessAfterToolContextReturns
 	}})
 	require.NoError(t, err)
 	assert.Equal(t, ProcessSessionStopped, finalStatus.Metadata["status"])
+}
+
+func TestProcessSessionReadWaitReturnsRetainedOutputAtRequestedOffset(t *testing.T) {
+	manager := newTestProcessSessionManager(t.Context(), t, 4)
+	tool := NewProcessSessionTool(manager)
+	started, err := manager.Start(t.Context(), "exec sleep 60")
+	require.NoError(t, err)
+	session, err := manager.lookup(t.Context(), started.SessionID)
+	require.NoError(t, err)
+	session.output.append([]byte("ab"))
+	call := ToolCall{Args: map[string]any{
+		"operation": "read", "session_id": started.SessionID, "offset": 2, "max_bytes": 3,
+	}}
+	initial, err := tool.Execute(t.Context(), call)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, initial.Metadata["next_offset"])
+	call.Args["wait_ms"] = 5000
+	appendOutput := time.AfterFunc(50*time.Millisecond, func() { session.output.append([]byte("12345")) })
+	defer appendOutput.Stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	result, err := tool.Execute(ctx, call)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, result.Metadata["offset"])
+	require.EqualValues(t, 6, result.Metadata["next_offset"])
+	require.Equal(t, true, result.Metadata["truncated"])
+	require.Contains(t, result.Output, `"output":"234"`)
+
+	call.Args["offset"] = 6
+	result, err = tool.Execute(ctx, call)
+	require.NoError(t, err, "retained bytes must be returned immediately even with wait_ms")
+	require.Contains(t, result.Output, `"output":"5"`)
+}
+
+func TestProcessSessionReadWaitCancellationAndStop(t *testing.T) {
+	manager := newTestProcessSessionManager(t.Context(), t, 1024)
+	tool := NewProcessSessionTool(manager)
+	started, err := manager.Start(t.Context(), "exec sleep 60")
+	require.NoError(t, err)
+	call := ToolCall{Args: map[string]any{
+		"operation": "read", "session_id": started.SessionID, "wait_ms": 5000,
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	result, err := tool.Execute(ctx, call)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, result)
+	snapshot, err := manager.Status(t.Context(), started.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, ProcessSessionRunning, snapshot.Status)
+
+	call.Args["wait_ms"] = 30
+	start := time.Now()
+	result, err = tool.Execute(t.Context(), call)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, time.Since(start), 30*time.Millisecond)
+	require.EqualValues(t, 0, result.Metadata["next_offset"])
+	require.Equal(t, ProcessSessionRunning, result.Metadata["status"])
+	require.NotContains(t, result.Metadata, "exit_code")
+	require.NotContains(t, result.Output, `"exit_code"`)
+
+	stopResult := make(chan error, 1)
+	stop := time.AfterFunc(50*time.Millisecond, func() {
+		_, stopErr := manager.Stop(t.Context(), started.SessionID)
+		stopResult <- stopErr
+	})
+	defer stop.Stop()
+	call.Args["wait_ms"] = 5000
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelWait()
+	result, err = tool.Execute(waitCtx, call)
+	require.NoError(t, err)
+	require.NoError(t, <-stopResult)
+	require.Equal(t, ProcessSessionStopped, result.Metadata["status"])
+	_, err = tool.Execute(waitCtx, call)
+	require.NoError(t, err, "an already stopped session must return without waiting")
+}
+
+func TestProcessSessionReadWaitIncludesTailAtNaturalExit(t *testing.T) {
+	manager := newTestProcessSessionManager(t.Context(), t, 1024)
+	tool := NewProcessSessionTool(manager)
+	started, err := manager.Start(t.Context(), "printf 'first '; sleep 0.05; printf final; exit 7")
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var output strings.Builder
+	var offset int64
+	for {
+		result, err := tool.Execute(ctx, ToolCall{Args: map[string]any{
+			"operation": "read", "session_id": started.SessionID, "offset": offset, "wait_ms": 1000,
+		}})
+		require.NoError(t, err)
+		var read struct {
+			Output     string               `json:"output"`
+			Status     ProcessSessionStatus `json:"status"`
+			NextOffset int64                `json:"next_offset"`
+			TotalBytes int64                `json:"total_bytes"`
+			ExitCode   *int                 `json:"exit_code"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(result.Output), &read))
+		output.WriteString(read.Output)
+		offset = read.NextOffset
+		if read.Status == ProcessSessionExited {
+			require.Equal(t, offset, read.TotalBytes)
+			require.Equal(t, "first final", output.String())
+			require.NotNil(t, read.ExitCode)
+			require.Equal(t, 7, *read.ExitCode)
+			require.Equal(t, 7, result.Metadata["exit_code"])
+			require.Equal(t, ProcessSessionLeaseActive, result.ProcessSessionLease.Phase)
+			status, err := tool.Execute(ctx, ToolCall{Args: map[string]any{
+				"operation": "status", "session_id": started.SessionID,
+			}})
+			require.NoError(t, err)
+			require.Equal(t, 7, status.Metadata["exit_code"])
+			require.Contains(t, status.Output, `"exit_code":7`)
+			break
+		}
+		require.Nil(t, read.ExitCode)
+	}
+}
+
+func TestProcessSessionOmitsExitCodeWhenCleanupIsUnconfirmed(t *testing.T) {
+	manager := newTestProcessSessionManager(t.Context(), t, 1024)
+	scope, err := manager.resolveScope(t.Context())
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	session := &managedProcessSession{
+		id: "unconfirmed-cleanup", manager: manager, originRunID: scope.RunID,
+		ctx: ctx, cancel: cancel,
+		output: newProcessSessionBuffer(1024), done: make(chan struct{}),
+	}
+	session.output.append([]byte("partial output"))
+	exit := 0
+	session.finish(managedLocalResult{readersJoined: true, cleanupErr: errProcessCleanupUnconfirmed}, &exit)
+	manager.sessions[session.id] = session
+	defer delete(manager.sessions, session.id)
+
+	tool := NewProcessSessionTool(manager)
+	result, err := tool.Execute(t.Context(), ToolCall{Args: map[string]any{
+		"operation": "read", "session_id": session.id, "wait_ms": 1000,
+	}})
+	require.NoError(t, err)
+	require.Contains(t, result.Output, `"output":"partial output"`)
+	require.Equal(t, ProcessSessionExited, result.Metadata["status"])
+	require.NotContains(t, result.Metadata, "exit_code")
+	require.NotContains(t, result.Output, `"exit_code"`)
+	require.Equal(t, ProcessSessionLeaseActive, result.ProcessSessionLease.Phase)
+	require.False(t, result.ProcessSessionLease.GroupAbsent)
+	status, err := tool.Execute(t.Context(), ToolCall{Args: map[string]any{
+		"operation": "status", "session_id": session.id,
+	}})
+	require.NoError(t, err)
+	require.Equal(t, ProcessSessionExited, status.Metadata["status"])
+	require.NotContains(t, status.Metadata, "exit_code", "status must use the same cleanup proof as read")
+	require.NotContains(t, status.Output, `"exit_code"`)
+	require.False(t, status.ProcessSessionLease.GroupAbsent)
+
+	stopped, err := manager.Stop(t.Context(), session.id)
+	require.ErrorIs(t, err, ErrProcessSessionCompletionUnknown)
+	require.Nil(t, stopped.ExitCode)
+}
+
+func TestProcessSessionReadWaitValidatesArguments(t *testing.T) {
+	manager := newTestProcessSessionManager(t.Context(), t, 1024)
+	type foreignRunKey struct{}
+	resolveScope := manager.config.ScopeResolver
+	manager.config.ScopeResolver = func(ctx context.Context) (ProcessSessionScope, error) {
+		scope, err := resolveScope(ctx)
+		if ctx.Value(foreignRunKey{}) != nil {
+			scope.RunID = "other-run"
+		}
+		return scope, err
+	}
+	tool := NewProcessSessionTool(manager)
+	started, err := manager.Start(t.Context(), "exec sleep 60")
+	require.NoError(t, err)
+	args := map[string]any{"operation": "read", "session_id": started.SessionID}
+	for _, wait := range []any{-1, 20001, 1.5, "100", nil} {
+		args["wait_ms"] = wait
+		_, err := tool.Execute(t.Context(), ToolCall{Args: args})
+		require.ErrorIs(t, err, ErrProcessSessionOperation, "invalid wait %v", wait)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	args["wait_ms"] = 0
+	_, err = tool.Execute(ctx, ToolCall{Args: args})
+	require.NoError(t, err)
+	args["offset"], args["wait_ms"] = 1, 20000
+	_, err = tool.Execute(ctx, ToolCall{Args: args})
+	require.ErrorContains(t, err, "offset exceeds total bytes")
+	delete(args, "offset")
+	for _, operation := range []string{"status", "stop"} {
+		args["operation"] = operation
+		_, err := tool.Execute(ctx, ToolCall{Args: args})
+		require.ErrorIs(t, err, ErrProcessSessionOperation)
+	}
+	_, err = tool.Execute(ctx, ToolCall{Args: map[string]any{
+		"operation": "start", "command": "true", "wait_ms": 0,
+	}})
+	require.ErrorIs(t, err, ErrProcessSessionOperation)
+
+	type wrappedManager struct{ ProcessSessionOperations }
+	otherTool := NewProcessSessionTool(wrappedManager{manager})
+	require.NotContains(t, otherTool.Parameters().(map[string]any)["properties"], "wait_ms")
+	args["operation"] = "read"
+	foreignRun := context.WithValue(ctx, foreignRunKey{}, true)
+	_, err = tool.Execute(foreignRun, ToolCall{Args: args})
+	require.ErrorIs(t, err, ErrProcessSessionScopeDenied)
+	_, err = otherTool.Execute(ctx, ToolCall{Args: args})
+	require.ErrorIs(t, err, ErrProcessSessionOperation)
 }
 
 func TestProcessSessionAdmissionAllowsHealthyJoinUntilAckAndRevokesOnFailure(t *testing.T) {

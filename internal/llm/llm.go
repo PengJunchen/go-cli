@@ -112,6 +112,9 @@ type RuntimeMetadata struct {
 	ReceiptOutcome string
 	// CompactionMarker is a runtime projection hint, not an execution authority.
 	CompactionMarker bool `json:",omitempty"`
+	// FileContextProjected and FileContextProtected tag provider-only read views.
+	FileContextProjected bool `json:"-"`
+	FileContextProtected bool `json:"-"`
 }
 
 // LocalStreamAbortCause marks cancellation initiated by a stream consumer
@@ -242,6 +245,10 @@ type ToolCall struct {
 	Name string `json:"name"`
 	// Args holds the tool arguments as a JSON-marshalable value.
 	Args any `json:"args,omitempty"`
+	// ViaToolInvoke records a host-resolved invocation in durable history.
+	// Canonical Name and Args are those of the target. Before dispatching a
+	// later model request, Core restores the original protocol-level call.
+	ViaToolInvoke bool `json:"via_tool_invoke,omitempty"`
 }
 
 // PrimaryUsageCoverage describes coverage of input and output counts for one

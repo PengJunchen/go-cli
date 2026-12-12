@@ -20,7 +20,8 @@ FROM alpine:3.20
 
 # Install only the strictly necessary packages.
 # ca-certificates is required for TLS; git and bash are needed for the bash tool.
-RUN apk add --no-cache ca-certificates git bash
+# tini reaps orphaned process-session descendants and forwards signals.
+RUN apk add --no-cache ca-certificates git bash tini
 
 # Create a non-root user and group for running the application.
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
@@ -32,5 +33,5 @@ RUN chmod 0755 /usr/local/bin/go-cli
 
 USER appuser
 
-ENTRYPOINT ["go-cli"]
+ENTRYPOINT ["/sbin/tini", "--", "go-cli"]
 CMD ["--help"]

@@ -36,6 +36,7 @@ func registerMCPSourceWithReload(ctx context.Context, rc *config.Config, registr
 	if source == nil || source.kind == mcpServerSourceNone {
 		return nil
 	}
+	source.materialize = rc != nil && stableToolPrefixEnabled(rc.Runtime)
 
 	providedOwner := owner != nil
 	if owner == nil {
@@ -118,7 +119,7 @@ func replaceMCPSourceGeneration(
 		}
 		return errors.Join(err, cleanupErr)
 	}
-	if err := owner.publishMCPGeneration(candidate, update); err != nil {
+	if err := owner.publishMCPGeneration(candidate, update, source.materialize); err != nil {
 		cleanupErr := owner.cleanupMCPCandidate(candidate)
 		return errors.Join(err, cleanupErr)
 	}

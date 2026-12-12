@@ -55,6 +55,17 @@ agent:
 
 Provider/model setup loads at startup. Prompt-only changes can use the supported dynamic refresh path described below. Prompt rules guide the model; approval and execution policy enforce action restrictions.
 
+### Adaptive reasoning
+
+Set `runtime.adaptive_thinking: true` to select reasoning effort from the task and runtime evidence. The default is off. Leave `agent.thinking` unset and omit `--thinking` to use it. An explicit reasoning level, including `none`, takes precedence. Restart the CLI after changing the setting.
+
+```yaml
+runtime:
+  adaptive_thinking: true
+```
+
+Short, simple requests can start at low effort, ordinary requests at medium, and complex work at high. The runtime can raise effort as tool work or errors accumulate. Short follow-ups can carry forward the current task's effort, while a new task is assessed independently. Each delegated child assesses its own task and allowed context. The provider and model determine which reasoning controls they support and how the selected effort affects usage.
+
 ## Skills, prompts, and custom commands
 
 ### Skill files
@@ -118,6 +129,61 @@ Review the changes described below and explain concrete risks.
 ```
 
 Type `/review the authentication changes` to submit the Markdown body followed by a blank line and `the authentication changes`. Trailing arguments are joined with spaces and appended; the command does not interpolate placeholders. These files store reusable prompts, not standalone shell commands. They load when the interactive command table is built; edit them and restart to refresh the table. Project command files require source trust.
+
+### Prefer particular tools
+
+Set `runtime.preferred_tools` in personal settings or trusted project configuration to prioritize already available tools when the model's tool list is shortened.
+
+```yaml
+runtime:
+  preferred_tools:
+    - git_status
+    - mcp__docs__lookup
+```
+
+List up to 16 unique, exact tool names in priority order. Use `preferred_tools: []` to clear an inherited list. The default profile keeps `tool_search` available when it shortens the list to 30 tools. It places trusted search results and explicit preferences ahead of the built-in `read`, `edit`, `bash`, `grep`, and `process_session`, then fills the remaining slots by relevance. The edge profile keeps its core tools available and uses a 12-tool list. Names outside the current tool scope are ignored. A preferred MCP tool can appear after its server is loaded, and execution still uses the usual policy and approvals. In dynamic mode, supported `/reload` changes apply to the next run after any required project trust verification. In regular mode, restart to apply changes.
+
+Tool selection projects the current authorized catalog. Ordinary short follow-ups can retain the current tool set. An explicit request for another tool, a clear task switch, compaction, or a change to trusted sources or available tools can rebuild it. Provider cache reuse depends on the provider and protocol.
+
+### Stable tool declarations
+
+Set `runtime.stable_tool_prefix: true` to keep the model's declarations limited to a fixed set of available core tools and discover additional tools on demand. It is off by default and can be used with the `default` or `edge` profile. Restart to change it. The fixed declaration list takes precedence over `runtime.preferred_tools` and reflects the current tool scope, such as a child agent's whitelist. Cache reuse and token charges depend on the provider.
+
+```yaml
+runtime:
+  stable_tool_prefix: true
+```
+
+The model can call the declared core tools directly. For a tool outside that set, it calls `tool_search`, reads the returned schema, then calls `tool_invoke` with the exact name and an arguments object. The following calls use an active MCP tool named `mcp__docs__lookup` that accepts `key`.
+
+1. Call `tool_search` with `{"query":"mcp__docs__lookup"}`.
+2. If the tool was returned with a `key` parameter, call `tool_invoke` with `{"name":"mcp__docs__lookup","arguments":{"key":"configuration"}}`.
+
+For a lazy MCP server, call `mcp_discover` with `{"server":"docs"}` before searching. Search must return the tool's schema in the current run and catalog generation. Search again after the catalog changes or a new run starts, including after resume. Use a specific name if search omits relevant results. The runtime applies the target's normal schema, scope, trust, approval, and execution checks. Durable records identify the target tool.
+
+### Projected tool results
+
+Set `runtime.history_result_projection: true` and restart to shorten eligible tool results in model requests. The default is off. Exact duplicate successful text can appear as a `duplicate_tool_result` reference. Under context pressure, older large results can appear as `older_tool_result` references with a short preview. Failed results, rich outputs, and control results such as `tool_search` stay intact during projection. The original receipts stay in the durable session when saving is enabled.
+
+```yaml
+runtime:
+  history_result_projection: true
+```
+
+To recover the text, call `history_result` with the marker's `reference`, for example `{"reference":"<reference from the marker>"}`. The result contains `text` and `next_offset`. Repeat with the same reference and `"offset"` set to the returned `next_offset` until it is `null`. Pages contain up to 512 bytes of UTF-8 text. Offsets are byte positions. References are bounded, apply only within the active run, and require continued access to the original tool. For a new run, inspect the source again or consult the saved session.
+
+### Incremental file reads
+
+Set `runtime.incremental_file_context: true` to reduce repeated file text in model requests. The default is off. Restart to change it.
+
+```yaml
+runtime:
+  incremental_file_context: true
+```
+
+Within a run, the built-in `read` checks the current file bytes on every call. When the model request still contains a complete baseline, repeated reads can appear as an unchanged notice or a short line diff. Compaction can remove that baseline, in which case the next available read appears in full. To request source text directly, pass `full: true`. Use `offset` and `limit` for a specific line window, including locations reported by a compiler or test. Durable read receipts retain their original text, and each delegated agent has an independent run scope.
+
+The built-in `edit` checks the captured file bytes against the most recently presented read version for that file. If another process modified the file, read it again before retrying the edit. Successful built-in edits and writes update the tracked version.
 
 ## Configured command tools
 
@@ -261,9 +327,13 @@ For parallel work, supply a tasks array without a top-level prompt:
 }
 ```
 
-`context_mode` defaults to `independent`. `inherit` copies only the parent conversation available immediately before dispatch, as reference data in the task prompt. It does not share a live conversation, copy execution records, or transfer authority. There is no `--subagent-context` flag or global subagent context setting.
+`context_mode` defaults to `independent`. Give an independent child a self-contained task with relevant paths and acceptance criteria. `inherit` includes up to 16 recent user and assistant text messages available immediately before dispatch, within a 16 KiB budget, as reference data in the task prompt. Parent tool exchanges, compaction summaries, and already inherited references from a grandparent are excluded. Choose the setting per dispatch or per task in a parallel batch.
+
+In either mode, a managed child can receive the current user's `~/.go-cli/AGENTS.md` from a regular file and `AGENTS.md` or `CLAUDE.md` from the workspace root through the current directory. This bounded context includes byte-identical instructions once. The runtime checks the instruction files and Git branch before reusing that context. Each child receives its own tool scope, conversation, and execution records.
 
 Every managed child has a separately assembled runtime with its own run owner, registry, approvals, and close lifecycle. Parent lineage is audit data. Normal configuration and constraints are applied again, and a parent Plan Mode restriction cannot be escaped through delegation. An explicit whitelist such as `mcp__docs__search` can cause the child's own MCP connection to activate before the run; it does not reuse the parent's MCP client or permit.
+
+Managed children with trusted Bash and no trusted `process_session` use foreground checks that fit their execution window. They treat first builds and tests as cold starts unless recent evidence shows the same target ran quickly, and return cold or uncertain checks to the parent before starting with the exact command, working directory, expected evidence, and unverified status.
 
 With `session.store_path` enabled, each child has its own physical session. Single and parallel text results display the nonempty child session IDs; structured metadata retains `physical_session_id` for a single result and `physical_session_ids` for parallel results. Resume a child using its exact ID:
 
@@ -364,11 +434,14 @@ Dynamic refresh prepares and validates a complete replacement while idle. If loa
 | Worker descriptor, executable, or declarations | Restart |
 | Compiled-in Go/native plugin code | Rebuild as needed, then restart |
 | Provider/session setup, runtime profile, loading mode, active MCP limits | Restart |
+| `runtime.stable_tool_prefix`, `runtime.history_result_projection`, `runtime.incremental_file_context`, `runtime.adaptive_thinking` | Restart |
 | Eager MCP sources in dynamic mode | Restart |
 | Reauthorized same-source Skill/Hook changes | Supported idle `/reload`; follow any candidate restart requirement |
 | Incompatible active source identity or existing-connection authorization bindings | Restart and required trust review |
 
 Refresh does not roll back completed external side effects. A late callback, cancellation, or lost response can leave an outcome unknown. Inspect durable pending actions before repeating an operation.
+
+For local comparisons of tool preferences or runtime settings, see the [tool-preference lab](../scripts/preference_lab/README.md) and [project learning guide](../scripts/project_learning/README.md).
 
 ## Sessions and recovery
 
@@ -404,9 +477,19 @@ While idle in an interactive conversation:
 
 For compatibility, `/session resume <current-entry-id>` also selects an entry in the current file; prefer `/session entry` (or `/session resume --entry <id>`) to make that intent clear. `@session:<entry-id>` quotes a visible transcript entry from the selected physical session, including another branch. It does not navigate, execute recorded tools, or expose execution-only journal entries.
 
+During a running turn, a steering instruction is delivered as user input between model iterations; it does not interrupt an active model request. With `session.store_path` enabled, the input is part of the saved transcript. If work is interrupted, resume the exact physical session and inspect pending actions before retrying. `/retry` starts a fresh attempt and does not undo prior effects.
+
 `/retry` preserves previous effects and uses fresh execution identities; it is not rollback. `/compact` may make an auxiliary model request when summary compaction is configured, preferring the configured small model. It reports when the conversation already fits. Stored summaries are historical context, not new instructions or execution authority. History operations cannot hide an unresolved run or bypass its pending-action checks. Session snapshots and general schema migration remain unsupported.
 
 For persistent sessions, `compaction.strategy: truncating` replaces an older prefix in the model context with a fixed omission notice, then retains an exact, unchanged recent suffix. It makes no factual summary; the complete older records remain saved. The default `micro_first`/`unified` strategy can use this same truncation when no summarizer is configured, or when the built-in summarizer's own local sizing checks determine that its summary cannot fit. Without a summarizer there is no summary-model request; the truncation fallback itself never requests another summary. Provider errors, cancellation, denied requests, unresolved resource cleanup, and persistence failures still return errors rather than trigger fallback. If the budget cannot accommodate the omission notice while preserving required system instructions, the current input, and complete tool exchanges, compaction fails explicitly. Choose summary compaction when you want a semantic account of older context, or truncation when an honest omission is sufficient.
+
+### Verification and machine-readable results
+
+Name the checks and deliverables in the prompt, for example, “Update the parser, run `go test ./internal/parser` after the last edit, and return JSON with `files`, `checks`, and `status`.” The runtime tracks exit status from recognized local verification commands executed through built-in Bash or process sessions during the current run. Use a standalone check such as `go test`, `make verify`, or `python -m pytest` to expose its actual exit status. Possible mutations after a pass can invalidate that pass. Run checks after the final change and wait for any background checks to finish. This status covers the observed commands. Review the reported checks against your requested acceptance criteria.
+
+When a tracked check fails or its current result is unknown, the runtime can withhold a candidate final response and let the model use the diagnostics to repair and recheck. If verification remains open, the final reply identifies the unresolved verification and can include partial deliverables. To change direction during a supported interactive run, queue a follow-up with the corrected instruction. It reaches the model at the next iteration. If the run has ended, submit the corrected task in the same session and include the new verification requirements.
+
+For automation, `./bin/go-cli prompt --output json '…'` writes one JSON event per line. Read the final non-incremental `message` event without tool calls. The runtime includes `verification_status` when it has tracked verification evidence. Its value is `passed`, `failed`, or `unknown`. Guarded generations can emit `verification_rejected` with usage and status while keeping the rejected text out of the output. When the prompt requests a JSON deliverable, check the verification status before parsing the final event's `content` as the requested artifact.
 
 ### Git-aware conversation branches
 
@@ -461,6 +544,12 @@ Only completed user/assistant text is eligible. Tool output, historical imports,
 Legacy records without workspace attribution remain unchanged and manually visible when that store is selected, but are never automatically injected into another project's prompt. A newly stated fact can be learned with proper project attribution even if an old unscoped record contains the same text. If the optional store is busy or unavailable, the CLI reports the issue and continues without memory for that invocation; JSON output remains separate from diagnostics.
 
 ## Execution and platform boundaries
+
+### Long-running command sessions
+
+Use `process_session start` for commands that may outlast a normal shell call, then read output with the returned `session_id`. For local process sessions, `read` accepts `wait_ms` from 0 to 20,000; a positive value waits at the output tail for new output, process exit, or the deadline. When a command is quiet and still running, use this wait instead of rapid empty reads. Continue from `next_offset` so output is not skipped. An empty read with status `running` is not completion. Treat a returned `exit_code` as the confirmed command result (`0` means success); if the exit code is absent, use `status` to diagnose and report completion as unconfirmed.
+
+The repository container image starts the CLI through `tini`, which forwards signals and reaps exited descendants of managed process sessions. For a custom Docker image, use `docker run --init` so the container has an init process with the same role. Process cleanup and a final exit code still depend on the CLI's managed-session checks.
 
 The CLI's managed command/Git/PR tools, state tools, built-in MCP transports, and host-owned worker requests support persistent execution through their specific completion contracts. A generic callback, custom registry replacement, or substituted client does not inherit that contract. A registered name in `/tools` establishes availability for discovery, not universal execution support. A known local process result is not a guarantee that every remote effect was rolled back or completed; uncertain remote results stay unknown.
 
