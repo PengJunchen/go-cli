@@ -52,6 +52,7 @@ type mcpServerSource struct {
 	initialRevision string
 	servers         []config.MCPServerConfig
 	initialErr      error
+	materialize     bool
 	manager         approval.TrustManager
 	trustMu         sync.Mutex
 	trustLatched    bool

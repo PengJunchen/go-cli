@@ -479,6 +479,7 @@ func (t *ProcessSessionTool) Execute(ctx context.Context, call ToolCall) (*ToolR
 		result, resultErr := processSessionSnapshotResult(call.ID, snapshot, "Process session started.")
 		if resultErr == nil {
 			if manager, ok := t.manager.(*LocalProcessSessionManager); ok {
+				reportLocalProcessSession(ctx, call.ID, snapshot.SessionID, command, manager.config.Workdir, snapshot.Status, snapshot.ExitCode)
 				phase := ProcessSessionLeaseActive
 				if snapshot.Status == ProcessSessionExited || snapshot.Status == ProcessSessionStopped {
 					phase = ProcessSessionLeaseStopped
@@ -532,6 +533,7 @@ func (t *ProcessSessionTool) Execute(ctx context.Context, call ToolCall) (*ToolR
 			Metadata:   metadata,
 		}
 		if manager := t.localManager(); manager != nil {
+			reportLocalProcessSession(ctx, call.ID, output.SessionID, "", "", output.Status, output.ExitCode)
 			lease := manager.leaseSnapshot(output.SessionID, ProcessSessionLeaseActive)
 			result.ProcessSessionLease = &lease
 			if output.quietWait {
@@ -560,6 +562,7 @@ func (t *ProcessSessionTool) Execute(ctx context.Context, call ToolCall) (*ToolR
 		result, resultErr := processSessionSnapshotResult(call.ID, snapshot, message)
 		if resultErr == nil {
 			if manager, ok := t.manager.(*LocalProcessSessionManager); ok {
+				reportLocalProcessSession(ctx, call.ID, snapshot.SessionID, "", "", snapshot.Status, snapshot.ExitCode)
 				phase := ProcessSessionLeaseActive
 				if snapshot.Status == ProcessSessionExited || snapshot.Status == ProcessSessionStopped {
 					phase = ProcessSessionLeaseStopped

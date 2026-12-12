@@ -541,6 +541,7 @@ func (m *ApprovalMiddleware) publishPreparedRevocation(expected tools.DispatchFe
 var planModeTrustedControlNames = map[string]struct{}{
 	"ask_user": {}, "tool_search": {}, "task_get": {}, "task_list": {},
 	"goal_get": {}, "goal_list": {}, "enter_plan_mode": {}, "exit_plan_mode": {},
+	tools.HistoryResultToolName: {},
 }
 
 func recordPreparedDecision(span tracing.TraceSpan, req tools.PreparedPolicyRequest, mode PermissionMode, outcome string, cached, plan, allowed bool) {

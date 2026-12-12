@@ -16,26 +16,7 @@ func cloneAgentMessages(messages []AgentMessage) []AgentMessage {
 
 	cloned := make([]AgentMessage, len(messages))
 	for i, message := range messages {
-		cloned[i] = message
-		if message.ContentBlocks != nil {
-			cloned[i].ContentBlocks = append([]llm.ContentBlock(nil), message.ContentBlocks...)
-			for j, block := range cloned[i].ContentBlocks {
-				if block.ImageURL != nil {
-					imageURL := *block.ImageURL
-					cloned[i].ContentBlocks[j].ImageURL = &imageURL
-				}
-			}
-		}
-		if message.Usage != nil {
-			usage := *message.Usage
-			cloned[i].Usage = &usage
-		}
-		if message.ToolCalls != nil {
-			cloned[i].ToolCalls = append([]llm.ToolCall(nil), message.ToolCalls...)
-			for j := range cloned[i].ToolCalls {
-				cloned[i].ToolCalls[j].Args = cloneProtocolJSONValue(message.ToolCalls[j].Args)
-			}
-		}
+		cloned[i] = cloneAgentMessage(message)
 	}
 	return cloned
 }

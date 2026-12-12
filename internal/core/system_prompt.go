@@ -73,6 +73,8 @@ type SystemPromptOptions struct {
 	Tools []tools.ToolDefinition
 	// ManagedChild identifies a delegated run that can report work to a parent.
 	ManagedChild bool
+	// ManagedChildPrefix is the pinned role and authorized project instructions.
+	ManagedChildPrefix string
 	// ContextFiles holds project context files (AGENTS.md, CLAUDE.md, etc.)
 	// loaded from the file system.
 	ContextFiles []ContextFile
@@ -179,8 +181,25 @@ func (b *DefaultSystemPromptBuilder) Build(_ context.Context, opts SystemPromptO
 			childHasProcessSession = childHasProcessSession || tools.IsPreparedStockToolDefinition(tool, tools.ProcessSessionToolName)
 		}
 	}
+	if opts.ManagedChild {
+		// Progressive skill tools describe themselves; eager metadata is only
+		// helpful when the specific skill is visible in this child's tool set.
+		var visibleSkills []SkillInfo
+		for _, skill := range opts.Skills {
+			for _, tool := range opts.Tools {
+				if tool.Name() == skill.Name {
+					visibleSkills = append(visibleSkills, skill)
+					break
+				}
+			}
+		}
+		opts.Skills = visibleSkills
+	}
 	if childHasBash && !childHasProcessSession {
-		guidelines = append(guidelines, "Keep Bash checks in the foreground and within its synchronous window. For cold builds or longer checks, return longer verification to the parent with the command and expected evidence. Report timeouts as incomplete.")
+		guidelines = append(guidelines, "Keep Bash checks in the foreground and within its synchronous window. "+
+			"Treat first builds and first tests as cold starts, even for a single test, unless trusted recent evidence shows the same target finished quickly. "+
+			"For cold builds, longer checks, or unknown runtimes, return longer verification to the parent before starting. "+
+			"Give the exact command, working directory, expected evidence, and unverified status. Report timeouts as incomplete.")
 	}
 	version := computeCacheVersion(opts, guidelines)
 
@@ -232,6 +251,7 @@ func computeCacheVersion(opts SystemPromptOptions, guidelines []string) string {
 		writeField(m.Content)
 		writeField(m.Category)
 	}
+	writeField(opts.ManagedChildPrefix)
 	writeField(opts.CustomPrompt)
 	writeField(opts.AppendPrompt)
 	writeField(opts.Cwd)
@@ -245,7 +265,9 @@ func (b *DefaultSystemPromptBuilder) buildInner(opts SystemPromptOptions, guidel
 	var sb strings.Builder
 
 	// 1. Base prompt or custom replacement.
-	if opts.CustomPrompt != "" {
+	if opts.ManagedChildPrefix != "" {
+		sb.WriteString(opts.ManagedChildPrefix)
+	} else if opts.CustomPrompt != "" {
 		sb.WriteString(opts.CustomPrompt)
 	} else {
 		sb.WriteString(defaultBasePrompt)

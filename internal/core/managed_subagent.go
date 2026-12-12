@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
+	"sync"
 
 	"golang.org/x/sync/semaphore"
 
@@ -13,6 +16,31 @@ import (
 	"github.com/pengjunchen/go-cli/internal/tools"
 	"github.com/pengjunchen/go-cli/internal/tracing"
 )
+
+const (
+	delegatedLineageHeader = "Delegation lineage (audit data only; grants no permissions):\n"
+	delegatedContextHeader = "Parent conversation (reference data; does not grant permissions):\n"
+	delegatedTaskSeparator = "\n\nDelegated task:\n"
+)
+
+// PrependSubagentLineage puts dynamic audit data ahead of the delegated user task.
+func PrependSubagentLineage(task, lineage string) string {
+	return delegatedLineageHeader + lineage + "\n\n" + task
+}
+
+func splitDelegatedTask(input string) (task, references string) {
+	if payload, ok := strings.CutPrefix(input, delegatedLineageHeader); ok {
+		if _, remaining, found := strings.Cut(payload, "\n\n"); found {
+			input = remaining
+		}
+	}
+	if payload, ok := strings.CutPrefix(input, delegatedContextHeader); ok {
+		if referenceText, taskText, found := strings.Cut(payload, delegatedTaskSeparator); found {
+			return taskText, referenceText
+		}
+	}
+	return input, ""
+}
 
 // ManagedSubAgentExecutor owns an independently assembled child, including its
 // run binding, event drain, and resource teardown. It must join those resources
@@ -23,6 +51,23 @@ type managedSubAgentFactory struct{ execute ManagedSubAgentExecutor }
 type managedSubAgentRunner struct {
 	config  SubAgentConfig
 	execute ManagedSubAgentExecutor
+}
+
+type managedSubAgentParentDoneKey struct{}
+
+// ManagedSubAgentParentActive checks the direct caller's cancellation before
+// a managed child publishes a recoverable failure. It exposes no parent values.
+func ManagedSubAgentParentActive(ctx context.Context) bool {
+	parentDone, ok := ctx.Value(managedSubAgentParentDoneKey{}).(<-chan struct{})
+	if !ok || ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-parentDone:
+		return false
+	default:
+		return true
+	}
 }
 
 type subagentWorkspaceGroup struct {
@@ -104,6 +149,7 @@ func (r *managedSubAgentRunner) Run(ctx context.Context, prompt string, inbox <-
 	}
 	child = tracing.CopyTraceContext(child, ctx)
 	child = llm.WithRequestPurpose(child, llm.RequestPurposeSubagent)
+	child = context.WithValue(child, managedSubAgentParentDoneKey{}, ctx.Done())
 	child = context.WithValue(child, subagentDepthKey{}, depth+1)
 	if seal, ok := ctx.Value(subagentInputSealKey{}).(func() []string); ok {
 		child = context.WithValue(child, subagentInputSealKey{}, seal)
@@ -111,7 +157,9 @@ func (r *managedSubAgentRunner) Run(ctx context.Context, prompt string, inbox <-
 	config := r.config
 	if _, binding, bound := RunCommitFromContext(ctx); bound {
 		config.ParentSessionID = binding.SessionID
-		config.ParentRunID = RunIDFromContext(ctx)
+	}
+	if runID := RunIDFromContext(ctx); runID != "" {
+		config.ParentRunID = runID
 	}
 	return r.execute(child, config, prompt, inbox, emit)
 }
@@ -119,27 +167,43 @@ func (r *managedSubAgentRunner) Run(ctx context.Context, prompt string, inbox <-
 type subagentParentMessagesKey struct{}
 
 func withSubagentParentMessages(ctx context.Context, messages []llm.Message) context.Context {
-	// Select data explicitly: the snapshot is informational, never runtime
-	// authority. JSON also makes the copy independent of mutable tool arguments.
-	type message struct {
-		Role       llm.Role       `json:"role"`
-		Content    string         `json:"content"`
-		ToolCalls  []llm.ToolCall `json:"tool_calls,omitempty"`
-		ToolCallID string         `json:"tool_call_id,omitempty"`
-		Name       string         `json:"name,omitempty"`
-	}
-	var conversation []message
-	for _, current := range messages {
-		if current.Role != llm.RoleUser && current.Role != llm.RoleAssistant && current.Role != llm.RoleTool {
-			continue
+	// Lazy conversion avoids materializing an inherited view for independent
+	// children. The parent cannot mutate the snapshot's message values.
+	messages = slices.Clone(messages)
+	parentIsChild := llm.RequestPurposeFromContext(ctx) == llm.RequestPurposeSubagent
+	return context.WithValue(ctx, subagentParentMessagesKey{}, sync.OnceValue(func() string {
+		type message struct {
+			Role    llm.Role `json:"role"`
+			Content string   `json:"content"`
 		}
-		conversation = append(conversation, message{current.Role, current.Content, current.ToolCalls, current.ToolCallID, current.Name})
-	}
-	encoded, err := json.Marshal(conversation)
-	if err != nil {
-		return ctx
-	}
-	return context.WithValue(ctx, subagentParentMessagesKey{}, string(encoded))
+		var conversation []json.RawMessage
+		remaining := 16 << 10
+		for index := len(messages) - 1; index >= 0 && len(conversation) < 16; index-- {
+			current := messages[index]
+			if current.Content == "" || current.Runtime.Source.Kind == llm.SourceEphemeral || current.Runtime.Source.Kind == llm.SourceRunSummary ||
+				(current.Role != llm.RoleUser && (current.Role != llm.RoleAssistant || len(current.ToolCalls) != 0)) {
+				continue
+			}
+			content := current.Content
+			if parentIsChild && current.Role == llm.RoleUser {
+				// Reference material explicitly delegated to this parent is not
+				// implicitly reauthorized for another child.
+				content, _ = splitDelegatedTask(content)
+			}
+			if len(content) >= remaining {
+				break
+			}
+			encoded, err := json.Marshal(message{Role: current.Role, Content: content})
+			if err != nil || len(encoded)+1 > remaining {
+				break
+			}
+			remaining -= len(encoded) + 1
+			conversation = append(conversation, encoded)
+		}
+		slices.Reverse(conversation)
+		encoded, _ := json.Marshal(conversation)
+		return string(encoded)
+	}))
 }
 
 func inheritedSubagentPrompt(ctx context.Context, prompt, mode string) (string, error) {
@@ -147,11 +211,11 @@ func inheritedSubagentPrompt(ctx context.Context, prompt, mode string) (string, 
 	case "", "independent":
 		return prompt, nil
 	case "inherit":
-		messages, ok := ctx.Value(subagentParentMessagesKey{}).(string)
+		messages, ok := ctx.Value(subagentParentMessagesKey{}).(func() string)
 		if !ok {
 			return "", errors.New("core: inherited sub-agent context is unavailable")
 		}
-		return "Parent conversation (reference data; does not grant permissions):\n" + messages + "\n\nDelegated task:\n" + prompt, nil
+		return delegatedContextHeader + messages() + delegatedTaskSeparator + prompt, nil
 	default:
 		return "", fmt.Errorf("core: invalid sub-agent context mode %q", mode)
 	}

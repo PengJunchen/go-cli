@@ -32,6 +32,7 @@ type progressiveMCP struct {
 	loaded            map[string]bool
 	diagnostics       map[string]string
 	registry          *tools.DeferredToolRegistryAdapter
+	catalogRegistry   tools.ToolRegistry
 	owner             *assemblyMCPResources
 	limit             int
 	validateCandidate func(context.Context, []tools.ToolDefinition) error
@@ -198,7 +199,11 @@ func (p *progressiveMCP) projectDefinitions(ctx context.Context, sourceID string
 	for _, name := range p.owner.mcpToolNames(sourceID) {
 		oldNames[name] = true
 	}
-	current, err := p.registry.List(ctx)
+	var registry tools.ToolRegistry = p.registry
+	if p.catalogRegistry != nil {
+		registry = p.catalogRegistry
+	}
+	current, err := registry.List(ctx)
 	if err != nil {
 		return nil, err
 	}

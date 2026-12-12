@@ -243,6 +243,7 @@ func (t *StreamingBashToolImpl) ExecuteStreaming(ctx context.Context, call ToolC
 		return readPipe(reader, stream, sink, call.ID, capture)
 	})
 	reportPreparedLocalProcessCompletion(ctx, lifecycle)
+	reportLocalBashCompletion(ctx, call.ID, command, workDir, lifecycle)
 	ms := time.Since(start).Milliseconds()
 	output, truncated := capture.output()
 	metadata := map[string]any{

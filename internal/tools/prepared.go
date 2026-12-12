@@ -853,6 +853,9 @@ func (p *preparedInvocation) observeToolSearchPromotion(ctx context.Context, obs
 	if observer == nil || capture == nil || !capture.recorded || dispatchErr != nil || result == nil || result.IsError || ctx == nil || ctx.Err() != nil {
 		return
 	}
+	if capture.stableOutput != "" && result.Output != capture.stableOutput {
+		return // a rewritten receipt no longer proves delivery of these schemas
+	}
 	if p.completionProof != CompletionInlinePipelineJoined {
 		return
 	}

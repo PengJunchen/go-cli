@@ -1,0 +1,4 @@
+{"kind":"message","run_id":"RUN_PLACEHOLDER","tool_calls":[{"id":"search","name":"tool_search","args":{"query":"test runner"}}],"usage":{"input_tokens":100,"primary_coverage":"complete","cache_read_input_tokens_reported":true,"cache_read_input_tokens":40}}
+{"kind":"tool_result","run_id":"RUN_PLACEHOLDER","tool_call_id":"search","receipt_outcome":"success","content":"Example search result"}
+{"kind":"message","run_id":"RUN_PLACEHOLDER","verification_status":"passed","usage":{"input_tokens":100,"primary_coverage":"complete","cache_read_input_tokens_reported":true,"cache_read_input_tokens":40},"content":"Example check completed"}
+{"kind":"done","content":"Example check completed"}

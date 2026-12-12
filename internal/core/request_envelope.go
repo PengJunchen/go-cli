@@ -9,6 +9,7 @@ import (
 
 	"github.com/pengjunchen/go-cli/internal/compaction"
 	"github.com/pengjunchen/go-cli/internal/llm"
+	"github.com/pengjunchen/go-cli/internal/tracing"
 )
 
 const requestEnvelopeDefaultCeiling = 8000
@@ -56,6 +57,7 @@ func newPreparedRequestBase(options []llm.Option) (preparedRequestBase, error) {
 }
 
 func (base preparedRequestBase) projectedMessages(messages []llm.Message) []llm.Message {
+	messages = projectStableToolHistory(messages)
 	if base.recoveryControl == nil {
 		return messages
 	}
@@ -66,6 +68,20 @@ func (base preparedRequestBase) projectedMessages(messages []llm.Message) []llm.
 }
 
 func prepareRequestPlan(
+	ctx context.Context,
+	proposal llm.CandidateProposal,
+	messages []llm.Message,
+	requestBase preparedRequestBase,
+	estimator compaction.TokenEstimator,
+	compactionCeiling int,
+) (*llm.PreparedRequestPlan, error) {
+	if ctx != nil {
+		messages = projectIncrementalFileReads(ctx, messages)
+	}
+	return prepareRequestPlanFromFileView(ctx, proposal, messages, requestBase, estimator, compactionCeiling)
+}
+
+func prepareRequestPlanFromFileView(
 	ctx context.Context,
 	proposal llm.CandidateProposal,
 	messages []llm.Message,
@@ -121,12 +137,26 @@ func prepareAdmittedRequestPlan(
 	estimator compaction.TokenEstimator,
 	compactionCeiling int,
 ) (*llm.PreparedRequestPlan, []llm.Message, int, error) {
-	plan, err := prepareRequestPlan(ctx, proposal, messages, requestBase, estimator, compactionCeiling)
+	presentation := messages
+	if ctx != nil {
+		presentation = projectIncrementalFileReads(ctx, messages)
+	}
+	plan, err := prepareRequestPlanFromFileView(ctx, proposal, presentation, requestBase, estimator, compactionCeiling)
 	if err != nil {
 		return nil, messages, currentSubmissionIndex, err
 	}
 	if plan.Estimate().AccountedMessages.State != llm.EstimateKnown {
 		return nil, messages, currentSubmissionIndex, &RequestEnvelopeError{Reason: "multimodal request accounting is unknown"}
+	}
+	if request := historyResultRequestFrom(ctx); request != nil {
+		projected, view, projectionErr := prepareHistoryResultPlan(ctx, request, proposal, presentation, requestBase, estimator, compactionCeiling, plan, plan.Estimate().MessageBudget, true)
+		if projectionErr != nil {
+			return nil, messages, currentSubmissionIndex, projectionErr
+		}
+		if projected != nil {
+			request.stage(projected, view)
+			return projected, messages, currentSubmissionIndex, nil
+		}
 	}
 	if envelopeEstimateFits(plan.Estimate()) {
 		return plan, messages, currentSubmissionIndex, nil
@@ -147,7 +177,8 @@ func prepareAdmittedRequestPlan(
 	if err != nil {
 		return nil, messages, currentSubmissionIndex, err
 	}
-	plan, err = prepareRequestPlan(ctx, proposal, compactedMessages, requestBase, estimator, compactionCeiling)
+	presentation = projectIncrementalFileReads(ctx, compactedMessages)
+	plan, err = prepareRequestPlanFromFileView(ctx, proposal, presentation, requestBase, estimator, compactionCeiling)
 	if err != nil {
 		return nil, compactedMessages, compactedSubmissionIndex, err
 	}
@@ -157,6 +188,17 @@ func prepareAdmittedRequestPlan(
 	if !envelopeEstimateFits(plan.Estimate()) {
 		return nil, messages, currentSubmissionIndex, &RequestEnvelopeError{Reason: "request still exceeds the message budget after compaction"}
 	}
+	var view historyResultView
+	request := historyResultRequestFrom(ctx)
+	if request != nil {
+		projected, staged, err := prepareHistoryResultPlan(ctx, request, proposal, presentation, requestBase, estimator, compactionCeiling, plan, plan.Estimate().MessageBudget, false)
+		if err != nil {
+			return nil, messages, currentSubmissionIndex, err
+		}
+		if projected != nil {
+			plan, view = projected, staged
+		}
+	}
 	if commit != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, messages, currentSubmissionIndex, err
@@ -165,7 +207,57 @@ func prepareAdmittedRequestPlan(
 			return nil, messages, currentSubmissionIndex, err
 		}
 	}
+	if request != nil && view.messages != nil {
+		request.stage(plan, view)
+	}
 	return plan, compactedMessages, compactedSubmissionIndex, nil
+}
+
+// prepareHistoryResultPlan keeps canonical history out of the presentation
+// rewrite. The candidate must still pass the regular envelope verification.
+func prepareHistoryResultPlan(ctx context.Context, request *historyResultRequest, proposal llm.CandidateProposal, messages []llm.Message,
+	base preparedRequestBase, estimator compaction.TokenEstimator, ceiling int, raw *llm.PreparedRequestPlan, target int, forecast bool,
+) (*llm.PreparedRequestPlan, historyResultView, error) {
+	estimate := raw.Estimate()
+	if estimate.AccountedMessages.State != llm.EstimateKnown || target <= 0 {
+		return nil, historyResultView{}, nil
+	}
+	budget := min(target, estimate.MessageBudget)
+	softBudget := budget
+	if forecast {
+		softBudget = request.state.forecastBudget(raw, messages, estimator, budget)
+	}
+	need := max(0, estimate.AccountedMessages.Tokens-softBudget)
+	view := request.state.project(ctx, messages, request.allowed, need > 0, need, estimator)
+	if len(view.messages) == 0 || &view.messages[0] == &messages[0] {
+		if envelopeEstimateFits(estimate) && estimate.AccountedMessages.Tokens <= target {
+			return raw, view, nil
+		}
+		return nil, historyResultView{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, historyResultView{}, err
+	}
+	projected, err := prepareRequestPlanFromFileView(ctx, proposal, view.messages, base, estimator, ceiling)
+	if err != nil {
+		return nil, historyResultView{}, err
+	}
+	if next := projected.Estimate(); !envelopeEstimateFits(next) || next.AccountedMessages.Tokens > target || next.AccountedMessages.Tokens >= estimate.AccountedMessages.Tokens {
+		if envelopeEstimateFits(estimate) && estimate.AccountedMessages.Tokens <= target {
+			return raw, historyResultView{seen: view.seen}, nil
+		}
+		return nil, historyResultView{}, nil
+	}
+	span, _ := tracing.SpanFromContext(ctx, "compaction.tool_result_projection", tracing.SpanKindInternal)
+	span.SetAttributes(
+		tracing.Attribute{Key: "new_references", Value: len(view.patches)},
+		tracing.Attribute{Key: "message_tokens_before", Value: estimate.AccountedMessages.Tokens},
+		tracing.Attribute{Key: "message_tokens_after", Value: projected.Estimate().AccountedMessages.Tokens},
+		tracing.Attribute{Key: "message_budget", Value: budget},
+		tracing.Attribute{Key: "forecast_budget", Value: softBudget},
+	)
+	span.End()
+	return projected, view, nil
 }
 
 // compactionMessageBudget reserves provider-only control outside canonical history.

@@ -104,9 +104,8 @@ type ModelConfig struct {
 	// establish the model's capacity. MaxTokens remains the local compaction
 	// ceiling and is reported separately.
 	ContextWindow int
-	// ThinkingLevel is the resolved LLM reasoning depth applied to every
-	// Generate/Stream call. Defaults to ThinkingMedium when no explicit
-	// option or config value is provided.
+	// ThinkingLevel is the fixed or default reasoning level. Adaptive reasoning
+	// selects its own level when enabled and there is no fixed setting.
 	ThinkingLevel llm.ThinkingLevel
 }
 
@@ -318,6 +317,9 @@ type AssembleOption func(*assembleConfig)
 type assembleConfig struct {
 	childToolNames          []string
 	managedChild            bool
+	childWorkingDirectory   string
+	childPromptPrefix       string
+	checkChildProject       func(context.Context) error
 	parentPlanCtrl          core.PlanModeController
 	parentRegistryCurrent   func() bool
 	providerAttemptObserver func(llm.ProviderAttemptResult) error
@@ -671,16 +673,18 @@ func newAssembleState(
 
 	lifetimeCtx, lifetimeCancel := context.WithCancel(ctx)
 	s := &assembleState{
-		ctx:            lifetimeCtx,
-		rc:             rc,
-		ac:             ac,
-		logger:         logger,
-		reg:            reg,
-		sessionID:      sessionID,
-		providerName:   providerName,
-		modelName:      modelName,
-		out:            out,
-		thinkingLevel:  thinkingLevel,
+		ctx:           lifetimeCtx,
+		rc:            rc,
+		ac:            ac,
+		logger:        logger,
+		reg:           reg,
+		sessionID:     sessionID,
+		providerName:  providerName,
+		modelName:     modelName,
+		out:           out,
+		thinkingLevel: thinkingLevel,
+		adaptiveThinking: rc != nil && rc.Runtime.AdaptiveThinking != nil && *rc.Runtime.AdaptiveThinking &&
+			ac.thinkingLevel == nil && strings.TrimSpace(rc.Agent.Thinking) == "",
 		eventBus:       core.NewMemoryEventBus(),
 		gitCwd:         gitCwd,
 		lifetimeCtx:    lifetimeCtx,
@@ -714,16 +718,17 @@ func resolveGitCwd(rc *config.Config) string {
 // methods. It is internal to the assembly process and not exposed to callers.
 type assembleState struct {
 	// Common dependencies
-	ctx           context.Context
-	rc            *config.Config
-	ac            assembleConfig
-	logger        *slog.Logger
-	reg           *core.DefaultRegistry
-	sessionID     string
-	providerName  string
-	modelName     string
-	out           io.Writer
-	thinkingLevel llm.ThinkingLevel
+	ctx              context.Context
+	rc               *config.Config
+	ac               assembleConfig
+	logger           *slog.Logger
+	reg              *core.DefaultRegistry
+	sessionID        string
+	providerName     string
+	modelName        string
+	out              io.Writer
+	thinkingLevel    llm.ThinkingLevel
+	adaptiveThinking bool
 
 	// Model section
 	model                  llm.BaseChatModel
@@ -1186,6 +1191,9 @@ func (s *assembleState) assembleTools() error {
 	}
 	if s.bashExecutionTimeoutSet {
 		regOpts = append(regOpts, tools.WithRegisteredBashTimeout(s.bashExecutionTimeout))
+	}
+	if s.rc != nil && s.rc.Runtime.IncrementalFileContext != nil && *s.rc.Runtime.IncrementalFileContext {
+		regOpts = append(regOpts, tools.WithRegisteredIncrementalFileContext())
 	}
 	if s.durableSession != nil && s.durableSession.manager != nil {
 		regOpts = append(regOpts, tools.WithRegisteredCanonicalWorkspaceRoot(s.durableSession.manager.root))
@@ -1979,6 +1987,12 @@ func (s *assembleState) assembleExtraTools() error {
 		core.NewAskUserQuestionTool(s.hitlEmitter, 30*time.Second),
 		tools.NewToolSearchTool(s.tr),
 	}
+	if s.rc != nil && s.rc.Runtime.HistoryResultProjection != nil && *s.rc.Runtime.HistoryResultProjection {
+		plan := s.planCtrl
+		trustedControls = append(trustedControls, tools.NewHistoryResultTool(func(name string) bool {
+			return plan != nil && !plan.ShouldBlockWrite(name)
+		}))
+	}
 	var trustedNetworkReads []tools.ToolDefinition
 	if s.durableSession == nil {
 		// Durable runs need an action-scoped completion receipt, which the
@@ -2019,12 +2033,17 @@ func (s *assembleState) assembleLoopAgent() {
 		core.WithLLM(s.model),
 		core.WithTools(s.tr),
 		core.WithAllowedToolNames(s.ac.childToolNames),
+		core.WithProjectPromptCheck(s.ac.checkChildProject),
 		core.WithModelWrapper(newModelWrapperWithChain(s.pw, s.modelChain, s.circuitBreaker, s.guardChain, s.telemetry)),
 		core.WithExecutionMode(core.ExecutionModeParallel),
 		core.WithTracer(s.tracer),
 		core.WithSteeringChannel(s.steerCh),
 		core.WithFollowUpChannel(s.followUpCh),
-		core.WithThinkingConfig(llm.ThinkingConfigForLevel(s.thinkingLevel)),
+	}
+	if s.adaptiveThinking {
+		loopOpts = append(loopOpts, core.WithAdaptiveThinking(true))
+	} else {
+		loopOpts = append(loopOpts, core.WithThinkingConfig(llm.ThinkingConfigForLevel(s.thinkingLevel)))
 	}
 	if s.guardChain != nil {
 		requiresSnapshot := dynamicRuntimeEnabled(s.rc)
@@ -2060,6 +2079,7 @@ func (s *assembleState) assembleLoopAgent() {
 	}
 	if s.rc != nil {
 		loopOpts = append(loopOpts, core.WithPreferredTools(s.rc.Runtime.PreferredTools))
+		loopOpts = append(loopOpts, core.WithStableToolPrefix(stableToolPrefixEnabled(s.rc.Runtime)))
 	}
 
 	s.assembleMemorySupport()
@@ -2071,17 +2091,22 @@ func (s *assembleState) assembleLoopAgent() {
 	if s.rc != nil && (s.rc.Runtime.Dynamic || progressiveSkillsEnabled(s.rc) || s.rc.MCP.Loading == "lazy") {
 		s.promptBuilder = &runtimePromptBuilder{inner: s.promptBuilder, maxBytes: s.rc.Runtime.MaxPromptBytes}
 	}
-	cwd, _ := os.Getwd() //nolint:errcheck
-	contextFiles, ctxErr := s.contextLoader.Load(s.ctx, cwd)
-	if ctxErr != nil {
-		s.logger.Warn("assemble_context_load_failed", "err", ctxErr)
+	cwd := s.ac.childWorkingDirectory
+	var contextFiles []core.ContextFile
+	if !s.ac.managedChild {
+		var ctxErr error
+		cwd, _ = os.Getwd() //nolint:errcheck
+		contextFiles, ctxErr = s.contextLoader.Load(s.ctx, cwd)
+		if ctxErr != nil {
+			s.logger.Warn("assemble_context_load_failed", "err", ctxErr)
+		}
 	}
 	var customPrompt, appendPrompt string
 	if s.rc != nil {
 		customPrompt = s.rc.Agent.SystemPrompt
 		appendPrompt = s.rc.Agent.AppendSystemPrompt
 	}
-	if s.extensionManager != nil {
+	if !s.ac.managedChild && s.extensionManager != nil {
 		prompts := s.extensionManager.Prompts()
 		sort.Slice(prompts, func(i, j int) bool {
 			if prompts[i].Priority != prompts[j].Priority {
@@ -2096,7 +2121,7 @@ func (s *assembleState) assembleLoopAgent() {
 			appendPrompt += "\n" + prompt.Text
 		}
 	}
-	s.runtimePromptOptions = core.SystemPromptOptions{Cwd: cwd, ContextFiles: contextFiles, Skills: s.skillInfos, CustomPrompt: customPrompt, AppendPrompt: appendPrompt, Memories: s.memoryRuntime.memories(), ManagedChild: s.ac.managedChild}
+	s.runtimePromptOptions = core.SystemPromptOptions{Cwd: cwd, ContextFiles: contextFiles, Skills: s.skillInfos, CustomPrompt: customPrompt, AppendPrompt: appendPrompt, Memories: s.memoryRuntime.memories(), ManagedChild: s.ac.managedChild, ManagedChildPrefix: s.ac.childPromptPrefix}
 	loopOpts = append(loopOpts, core.WithSystemPromptBuilder(s.promptBuilder), core.WithSystemPromptOptions(s.runtimePromptOptions))
 
 	s.loop = core.NewLoopAgent(loopOpts...)
@@ -3068,6 +3093,11 @@ func registerSkillTools(ctx context.Context, rc *config.Config, tr tools.Deferre
 			}
 		} else {
 			regErr = tr.RegisterDeferred(ctx, (*defCopy).Name(), loader)
+		}
+		if regErr == nil && rc != nil && stableToolPrefixEnabled(rc.Runtime) {
+			// The definition is already loaded and verified. Use the normal
+			// deferred registration path to publish its local adapter and schema.
+			_, regErr = tr.Get(ctx, (*defCopy).Name())
 		}
 		if regErr != nil {
 			slog.Warn("assemble_skill_register_failed", "skill", (*def).Name(), "err", regErr)

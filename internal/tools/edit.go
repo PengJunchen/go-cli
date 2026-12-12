@@ -81,7 +81,8 @@ type EditFileTool struct {
 	// included in the ToolResult metadata under "diff".
 	diffGenerator DiffGenerator
 	// fileTracker, when set, creates backup checkpoints before editing files.
-	fileTracker *FileTracker
+	fileTracker            *FileTracker
+	incrementalFileContext bool
 }
 
 var _ ToolDefinition = (*EditFileTool)(nil)
@@ -127,7 +128,7 @@ func (t *EditFileTool) PromptGuidelines() []string {
 // old_string and replacing it with new_string. The old_string must match
 // exactly once; zero or multiple occurrences produce an error. An empty
 // new_string removes the matched block.
-func (t *EditFileTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, error) {
+func (t *EditFileTool) Execute(ctx context.Context, call ToolCall) (_ *ToolResult, returnedErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -163,6 +164,15 @@ func (t *EditFileTool) Execute(ctx context.Context, call ToolCall) (*ToolResult,
 		logger.Error("edit.path_traversal", "path", path, "err", err)
 		return nil, err
 	}
+	var trackedPath string
+	if t.incrementalFileContext && FileContextReadsAvailable(ctx) {
+		trackedPath = fileContextPath(abspath)
+		defer func() {
+			if returnedErr != nil {
+				markFileContextFailure(ctx, trackedPath)
+			}
+		}()
+	}
 	if err := rejectUnchangedPreparedEditRetry(ctx, abspath, oldString); err != nil {
 		span.SetAttributes(tracing.Attribute{Key: "success", Value: false})
 		logger.Error("edit.recovery_retry_blocked", "path", abspath)
@@ -186,6 +196,10 @@ func (t *EditFileTool) Execute(ctx context.Context, call ToolCall) (*ToolResult,
 	}
 	defer func() { _ = target.close() }()
 	content, mode := target.snapshot()
+	if err := checkFileContextEdit(ctx, trackedPath, content); err != nil {
+		reportTargetError("edit.conflict", err)
+		return nil, err
+	}
 
 	data := string(content)
 	count := strings.Count(data, oldString)
@@ -240,6 +254,7 @@ func (t *EditFileTool) Execute(ctx context.Context, call ToolCall) (*ToolResult,
 		reportTargetError("edit.write_failed", werr)
 		return nil, fmt.Errorf("edit: %w", werr)
 	}
+	recordFileContextMutation(ctx, trackedPath, updated, false)
 
 	span.SetAttributes(tracing.Attribute{Key: "success", Value: true})
 	logger.Info("edit.done",

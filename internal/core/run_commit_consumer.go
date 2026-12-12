@@ -148,7 +148,8 @@ func dispatchPreparedRunCommitCall(ctx context.Context, invocation tools.Prepare
 		handoffRunCompletionTask(ctx, taskID)
 	}()
 
-	guardedCtx, finishCapability, admissionErr := beginRunCapability(ctx, invocation.NormalizedCall().Name)
+	call := invocation.NormalizedCall()
+	guardedCtx, finishCapability, admissionErr := beginRunCapability(ctx, call.Name)
 	if admissionErr != nil {
 		return runCommitDispatchResult{output: "Error: capability authorization revoked", isError: true, err: admissionErr}
 	}
@@ -179,6 +180,9 @@ func dispatchPreparedRunCommitCall(ctx context.Context, invocation tools.Prepare
 		toolResult, err = streaming.DispatchStreaming(ctx, streamSink)
 	} else {
 		toolResult, err = invocation.Dispatch(ctx)
+	}
+	if tools.IsStockNonMutatingInvocation(invocation) {
+		recordVerificationNonMutating(ctx, call.ID, call.Name)
 	}
 	if toolResult != nil {
 		result.metadata = cloneStringAnyMap(toolResult.Metadata)
@@ -242,8 +246,7 @@ func dispatchPreparedRunCommitCall(ctx context.Context, invocation tools.Prepare
 		return result
 	}
 	result.contentBlocks = blocks
-	captureMaterializedArtifact(ctx, invocation.NormalizedCall(), toolResult)
-	call := invocation.NormalizedCall()
+	captureMaterializedArtifact(ctx, call, toolResult)
 	result.output, result.receiptOutputTruncated = boundedSuccessfulReceiptOutput(toolResult.Output, call.ID, call.Name)
 	result.isError = toolResult.IsError
 	result.sourceTruncated = sourceTruncatedFromMetadata(toolResult.Metadata)

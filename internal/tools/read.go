@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pengjunchen/go-cli/internal/tracing"
 )
@@ -63,6 +64,7 @@ type ReadTool struct {
 	names                  []string
 	whitelist              PathWhitelist
 	canonicalWorkspaceRoot string
+	incrementalFileContext bool
 }
 
 var _ ToolDefinition = (*ReadTool)(nil)
@@ -94,18 +96,25 @@ func (t *ReadTool) Names() []string { return t.names }
 
 // Description returns a brief description of the tool.
 func (t *ReadTool) Description() string {
+	if t.incrementalFileContext {
+		return "read: reads a text file or PNG/JPEG image (up to 512 KiB; requires an image-capable model), or lists a directory. Repeated text reads may show changes only. Set full=true for the complete text or use offset (1-based source line) and limit (line count) for a bounded text window."
+	}
 	return "read: reads a text file or PNG/JPEG image (up to 512 KiB; requires an image-capable model), or lists a directory. Optional offset (1-based line) and limit (line count) apply only to text files and return a bounded source window. Args: path (string), offset (integer), limit (integer)."
 }
 
 // Parameters returns the JSON Schema for the path this tool reads or lists.
 func (t *ReadTool) Parameters() any {
+	properties := map[string]any{
+		"path":   map[string]any{"type": "string"},
+		"offset": map[string]any{"type": "integer", "minimum": 1, "maximum": maxReadWindowParameter, "description": "Optional 1-based first source line."},
+		"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": maxReadWindowParameter, "description": "Optional maximum number of source lines."},
+	}
+	if t.incrementalFileContext {
+		properties["full"] = map[string]any{"type": "boolean", "description": "Return the source text without incremental projection. If offset or limit is given, return that window."}
+	}
 	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"path":   map[string]any{"type": "string"},
-			"offset": map[string]any{"type": "integer", "minimum": 1, "maximum": maxReadWindowParameter, "description": "Optional 1-based first source line."},
-			"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": maxReadWindowParameter, "description": "Optional maximum number of source lines."},
-		},
+		"type":                 "object",
+		"properties":           properties,
 		"required":             []any{"path"},
 		"additionalProperties": false,
 	}
@@ -114,7 +123,7 @@ func (t *ReadTool) Parameters() any {
 // Execute reads the file at the given path (relative paths resolve against the
 // workdir). Directories are listed, not descended into. A file larger than the
 // configured maximum produces an error.
-func (t *ReadTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, error) {
+func (t *ReadTool) Execute(ctx context.Context, call ToolCall) (_ *ToolResult, returnedErr error) {
 	span, _ := tracing.SpanFromContext(ctx, "tool.call", tracing.SpanKindClient)
 	logger := tracing.NewTraceLogger(span, slog.Default())
 
@@ -140,12 +149,28 @@ func (t *ReadTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, err
 			return nil, fmt.Errorf("read: window: %w", err)
 		}
 	}
+	var full bool
+	if raw, present := call.Args["full"]; t.incrementalFileContext && present {
+		var valid bool
+		if full, valid = raw.(bool); !valid {
+			return nil, errors.New("read: full must be a boolean")
+		}
+	}
 
 	abspath, err := t.resolvePath(path)
 	if err != nil {
 		span.SetAttributes(tracing.Attribute{Key: "success", Value: false})
 		logger.Error("read.resolve_failed", "path", path, "err", err)
 		return nil, err
+	}
+	var trackedPath string
+	if t.incrementalFileContext && fileContextFrom(ctx) != nil {
+		trackedPath = fileContextPath(abspath)
+		defer func() {
+			if returnedErr != nil {
+				markFileContextFailure(ctx, trackedPath)
+			}
+		}()
 	}
 
 	// Lstat does not follow symlinks, so the ModeSymlink bit is visible here.
@@ -292,16 +317,35 @@ func (t *ReadTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, err
 		"bytes", len(data),
 		"duration_ms", time.Since(start).Milliseconds())
 	result.preparedReadEvidence = bindPreparedReadEvidence(ctx, abspath, data)
+	if trackedPath != "" && utf8.Valid(data) && t.whitelist.IsAllowed(trackedPath) && sameFileContextTarget(f, trackedPath) {
+		wholeText := !window.enabled && !strings.ContainsRune(result.Output, 0)
+		recordFileContextRead(ctx, call.ID, trackedPath, data, result.Output, wholeText, full)
+	}
 
 	return result, nil
 }
 
 // PromptGuidelines returns usage hints for the read tool.
 func (t *ReadTool) PromptGuidelines() []string {
+	if t.incrementalFileContext {
+		return []string{
+			"Use read to examine files instead of cat or sed. When a compiler or test gives a file and line, use offset and limit for a window around that line.",
+			"A repeated read may return an unchanged notice or a diff against an earlier receipt. Set full=true and omit offset and limit to recover complete source text.",
+		}
+	}
 	return []string{
 		"Use read to examine files instead of cat or sed",
 		"Use grep to find relevant source, then read a bounded window with offset and limit when useful; omit both to read the complete file.",
 	}
+}
+
+func sameFileContextTarget(open *os.File, path string) bool {
+	opened, err := open.Stat()
+	if err != nil || !opened.Mode().IsRegular() {
+		return false
+	}
+	current, err := os.Stat(path)
+	return err == nil && os.SameFile(opened, current)
 }
 
 // resolvePath resolves a possibly-relative path against the workdir, prevents

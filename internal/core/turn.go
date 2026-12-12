@@ -3,6 +3,8 @@ package core
 import (
 	"reflect"
 	"time"
+
+	"github.com/pengjunchen/go-cli/internal/llm"
 )
 
 // TurnStatus describes the lifecycle state of a Turn.
@@ -95,7 +97,23 @@ func cloneTurn(turn Turn) Turn {
 }
 
 func cloneAgentMessage(message AgentMessage) AgentMessage {
-	return cloneAgentMessages([]AgentMessage{message})[0]
+	if message.ContentBlocks != nil {
+		message.ContentBlocks = append([]llm.ContentBlock(nil), message.ContentBlocks...)
+		for i, block := range message.ContentBlocks {
+			if block.ImageURL != nil {
+				imageURL := *block.ImageURL
+				message.ContentBlocks[i].ImageURL = &imageURL
+			}
+		}
+	}
+	message.Usage = cloneUsage(message.Usage)
+	if message.ToolCalls != nil {
+		message.ToolCalls = append([]llm.ToolCall(nil), message.ToolCalls...)
+		for i := range message.ToolCalls {
+			message.ToolCalls[i].Args = cloneProtocolJSONValue(message.ToolCalls[i].Args)
+		}
+	}
+	return message
 }
 
 func cloneStringAnyMap(input map[string]any) map[string]any {

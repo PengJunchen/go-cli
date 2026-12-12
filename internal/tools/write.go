@@ -154,7 +154,8 @@ type WriteTool struct {
 	// existing files. It is included in the ToolResult metadata under "diff".
 	diffGenerator DiffGenerator
 	// fileTracker, when set, creates backup checkpoints before writing files.
-	fileTracker *FileTracker
+	fileTracker            *FileTracker
+	incrementalFileContext bool
 }
 
 var _ ToolDefinition = (*WriteTool)(nil)
@@ -285,6 +286,10 @@ func (t *WriteTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, er
 	}
 
 	var written int
+	var trackedPath string
+	if t.incrementalFileContext && FileContextReadsAvailable(ctx) {
+		trackedPath = fileContextPath(abspath)
+	}
 	if appendMode && exists {
 		f, err := os.OpenFile(abspath, os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
@@ -316,6 +321,7 @@ func (t *WriteTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, er
 		}
 	}
 
+	recordFileContextMutation(ctx, trackedPath, content, appendMode && exists)
 	span.SetAttributes(tracing.Attribute{Key: "success", Value: true})
 	logger.Info("write.done",
 		"path", abspath,

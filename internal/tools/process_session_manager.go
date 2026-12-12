@@ -1187,7 +1187,7 @@ func (s *managedProcessSession) finish(lifecycle managedLocalResult, exitCode *i
 	s.groupAbsent = lifecycle.containmentProven
 	s.leaderWaited = lifecycle.containmentProven
 	s.readersJoined = lifecycle.readersJoined
-	if s.cleanupErr == nil && s.groupAbsent && s.leaderWaited && s.readersJoined {
+	if s.cleanupErr == nil && s.groupAbsent && s.leaderWaited && s.readersJoined && !lifecycle.escalated {
 		s.exitCode = exitCode
 	}
 	if s.stopRequested || lifecycle.interrupted {

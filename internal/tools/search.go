@@ -100,6 +100,7 @@ type toolSearchResultCapture struct {
 	registryVersioned bool
 	query             string
 	matchedNames      []string
+	stableOutput      string
 	recorded          bool
 }
 
@@ -121,7 +122,7 @@ func withToolSearchResultCapture(ctx context.Context, capture *toolSearchResultC
 	return context.WithValue(ctx, toolSearchResultCaptureKey{}, capture)
 }
 
-func recordToolSearchResults(ctx context.Context, callID string, registry ToolRegistry, query string, matchedNames []string) {
+func recordToolSearchResults(ctx context.Context, callID string, registry ToolRegistry, query string, matchedNames []string, stableOutput string) {
 	if ctx == nil {
 		return
 	}
@@ -134,6 +135,7 @@ func recordToolSearchResults(ctx context.Context, callID string, registry ToolRe
 		matchedNames = matchedNames[:toolSearchPromotionMatchLimit]
 	}
 	capture.matchedNames = append([]string(nil), matchedNames...)
+	capture.stableOutput = stableOutput
 	if catalog, ok := ctx.Value(toolSearchCatalogKey{}).(toolSearchCatalog); ok {
 		capture.registryVersion = catalog.version
 		capture.registryVersioned = catalog.versioned
@@ -180,6 +182,7 @@ func (*ToolSearchTool) Parameters() any {
 type searchResult struct {
 	Name        string
 	Description string
+	definition  ToolDefinition
 }
 
 // Execute searches the underlying registry for tools whose name or
@@ -241,7 +244,7 @@ func (t *ToolSearchTool) Execute(ctx context.Context, call ToolCall) (*ToolResul
 		if explicitCategory && categorizeTool(def) != category {
 			continue
 		}
-		results = append(results, searchResult{Name: def.Name(), Description: def.Description()})
+		results = append(results, searchResult{Name: def.Name(), Description: def.Description(), definition: def})
 	}
 
 	// Deterministic ordering: sort by name, then by description.
@@ -251,14 +254,6 @@ func (t *ToolSearchTool) Execute(ctx context.Context, call ToolCall) (*ToolResul
 		}
 		return results[i].Description < results[j].Description
 	})
-
-	var sb strings.Builder
-	for _, r := range results {
-		sb.WriteString(r.Name)
-		sb.WriteString("\t")
-		sb.WriteString(r.Description)
-		sb.WriteString("\n")
-	}
 
 	span.SetAttributes(
 		tracing.Attribute{Key: "query", Value: query},
@@ -272,11 +267,27 @@ func (t *ToolSearchTool) Execute(ctx context.Context, call ToolCall) (*ToolResul
 		"category", string(category),
 		"matches", len(results),
 		"duration_ms", time.Since(start).Milliseconds())
+	if scope, _ := ctx.Value(stableToolSearchKey{}).(stableToolSearchScope); scope.registry != nil {
+		output, names, err := stableToolSearchResult(query, results)
+		if err != nil {
+			return nil, fmt.Errorf("tool_search: encode tool schemas: %w", err)
+		}
+		if err := scope.checkCatalog(ctx); err != nil {
+			return nil, err
+		}
+		recordToolSearchResults(ctx, call.ID, t.reg, query, names, output)
+		return &ToolResult{Output: output, Metadata: map[string]any{"query": query, "category": string(category), "matches": len(names)}}, nil
+	}
+	var sb strings.Builder
 	matchedNames := make([]string, len(results))
 	for index, result := range results {
+		sb.WriteString(result.Name)
+		sb.WriteString("\t")
+		sb.WriteString(result.Description)
+		sb.WriteString("\n")
 		matchedNames[index] = result.Name
 	}
-	recordToolSearchResults(ctx, call.ID, t.reg, query, matchedNames)
+	recordToolSearchResults(ctx, call.ID, t.reg, query, matchedNames, "")
 
 	return &ToolResult{
 		Output:   strings.TrimSuffix(sb.String(), "\n"),

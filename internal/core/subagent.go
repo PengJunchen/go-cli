@@ -47,6 +47,10 @@ type SubAgentConfig struct {
 	Name string
 	// SystemPrompt is the system prompt bound to the sub-task harness.
 	SystemPrompt string
+	// Role identifies a requested role when partitioning managed prompt reuse.
+	Role string
+	// CustomSystemPrompt marks task-specific prompt text, which is never shared.
+	CustomSystemPrompt bool
 	// Tools lists the tool names available to the sub-task.
 	Tools []string
 	// Model is the chat model the sub-task uses.

@@ -239,6 +239,7 @@ func (t *BashTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, err
 		return readErr == nil, readErr
 	})
 	reportPreparedLocalProcessCompletion(ctx, lifecycle)
+	reportLocalBashCompletion(ctx, call.ID, command, workDir, lifecycle)
 	ms := time.Since(start).Milliseconds()
 	_, _, output, truncated := capture.snapshot("\n[output truncated]")
 	metadata := map[string]any{

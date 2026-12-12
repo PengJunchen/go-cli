@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,17 +68,20 @@ type loopConfig struct {
 	maxIterations                  int
 	allowedToolNames               []string
 	preferredTools                 []string
+	stableToolPrefix               bool
 	modelWrapper                   ModelWrapper
 	executionMode                  ExecutionMode
 	toolInterceptors               []ToolInterceptor
 	contextToolInterceptors        []ContextToolInterceptor
 	systemPromptOverride           string
 	promptBuilder                  SystemPromptBuilder
+	projectPromptCheck             func(context.Context) error
 	promptOpts                     SystemPromptOptions
 	tracer                         *tracing.Tracer
 	steerCh                        chan string
 	followUpCh                     chan string
 	thinkingConfig                 *llm.ThinkingConfig
+	adaptiveThinking               bool
 	midTurnCompactor               *compaction.MidTurnCompact
 	compactor                      compaction.Compactor
 	estimator                      compaction.TokenEstimator
@@ -216,6 +220,11 @@ func WithThinkingConfig(cfg llm.ThinkingConfig) LoopOption {
 	}
 }
 
+// WithProjectPromptCheck checks the provenance of pinned project instructions before model calls.
+func WithProjectPromptCheck(check func(context.Context) error) LoopOption {
+	return func(c *loopConfig) { c.projectPromptCheck = check }
+}
+
 // LoopAgent is the pure ReAct (think -> act -> observe) loop. It is stateless
 // with respect to a session: given a Submission it drives a conversation with
 // the injected chat model, servicing any tool calls the model requests, and
@@ -230,17 +239,20 @@ type LoopAgent struct {
 	maxIterations                  int
 	allowedToolNames               []string
 	preferredTools                 []string
+	stableToolPrefix               bool
 	modelWrapper                   ModelWrapper
 	executionMode                  ExecutionMode
 	toolInterceptors               []ToolInterceptor
 	contextToolInterceptors        []ContextToolInterceptor
 	systemPromptOverride           string
 	promptBuilder                  SystemPromptBuilder
+	projectPromptCheck             func(context.Context) error
 	promptOpts                     SystemPromptOptions
 	tracer                         *tracing.Tracer
 	steerCh                        chan string
 	followUpCh                     chan string
 	thinkingConfig                 *llm.ThinkingConfig
+	adaptiveThinking               bool
 	midTurnCompactor               *compaction.MidTurnCompact
 	compactor                      compaction.Compactor
 	estimator                      compaction.TokenEstimator
@@ -338,17 +350,20 @@ func NewLoopAgent(opts ...LoopOption) *LoopAgent {
 		maxIterations:                  cfg.maxIterations,
 		allowedToolNames:               append([]string(nil), cfg.allowedToolNames...),
 		preferredTools:                 slices.Clone(cfg.preferredTools),
+		stableToolPrefix:               cfg.stableToolPrefix,
 		modelWrapper:                   cfg.modelWrapper,
 		executionMode:                  cfg.executionMode,
 		toolInterceptors:               append([]ToolInterceptor(nil), cfg.toolInterceptors...),
 		contextToolInterceptors:        append([]ContextToolInterceptor(nil), cfg.contextToolInterceptors...),
 		systemPromptOverride:           cfg.systemPromptOverride,
 		promptBuilder:                  cfg.promptBuilder,
+		projectPromptCheck:             cfg.projectPromptCheck,
 		promptOpts:                     cfg.promptOpts,
 		tracer:                         cfg.tracer,
 		steerCh:                        cfg.steerCh,
 		followUpCh:                     cfg.followUpCh,
 		thinkingConfig:                 cfg.thinkingConfig,
+		adaptiveThinking:               cfg.adaptiveThinking,
 		midTurnCompactor:               cfg.midTurnCompactor,
 		compactor:                      cfg.compactor,
 		estimator:                      cfg.estimator,
@@ -516,9 +531,13 @@ func (l *LoopAgent) Run(ctx context.Context, submission Submission, stream ...Ev
 // owned by this invocation. Prior submission history remains model context
 // only and is never copied into Transcript.
 func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, stream ...EventStream) (runResult CanonicalRunResult, runErr error) {
+	ctx = tools.WithFileContextRun(ctx)
+	ctx = withHistoryResultRequest(ctx, nil)
 	ctx = withMaterializedArtifactAudit(ctx)
+	ctx = tools.WithToolCatalogPins(ctx, nil)
 	registry := l.toolRegistryForRun(ctx)
 	preferredTools := runPreferredTools(ctx, l.preferredTools)
+	stablePrefix := runStableToolPrefix(ctx, l.stableToolPrefix) && (len(l.allowedToolNames) == 0 || slices.Contains(l.allowedToolNames, "tool_search"))
 	events := make([]AgentEvent, 0)
 	transcript := []TranscriptEntry{{Message: AgentMessage{
 		Role:      string(llm.RoleUser),
@@ -652,8 +671,25 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 	var searchTool tools.TopToolsProvider
 	var modelToolSchemas []llm.ToolDefinition
 	var schemasByName map[string]llm.ToolDefinition
+	var stableCatalog stableToolCatalog
 	setModelSchemas := func() {
-		modelToolSchemas = l.buildToolDefinitionsFor(spanCtx, registry, toolCatalogVersion, toolDefs)
+		if !slices.Contains(disclosure.pinned, tools.HistoryResultToolName) {
+			for _, def := range toolDefs {
+				if tools.IsHistoryResultTool(def) {
+					disclosure.pinned = append(slices.Clone(disclosure.pinned), tools.HistoryResultToolName)
+					break
+				}
+			}
+		}
+		if stablePrefix {
+			stableCatalog = newStableToolCatalog(toolDefs, toolCatalogVersion)
+			modelToolSchemas = defsToLLMTools(stableCatalog.visible)
+			logger.Info("core.loop.stable_tool_prefix", "declared_tools", len(modelToolSchemas),
+				"searchable_tools", len(stableCatalog.searchable), "catalog_version", toolCatalogVersion)
+		} else {
+			modelToolSchemas = l.buildToolDefinitionsFor(spanCtx, registry, toolCatalogVersion, toolDefs)
+			searchTool = toolRankingProvider(toolDefs)
+		}
 		schemasByName = make(map[string]llm.ToolDefinition, len(modelToolSchemas))
 		for _, definition := range modelToolSchemas {
 			schemasByName[definition.Name] = definition
@@ -667,10 +703,9 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		} else {
 			logger.Warn("core.loop.list_tools_failed", "err", err)
 		}
-		searchTool = toolRankingProvider(toolDefs)
 	}
 	filterTools := func() bool {
-		return visibilityLimit > 0 && len(toolDefs) > visibilityLimit && (searchTool != nil || compactToolVisibility)
+		return !stablePrefix && visibilityLimit > 0 && len(toolDefs) > visibilityLimit && (searchTool != nil || compactToolVisibility)
 	}
 
 	eventCoordinates := agentEventCoordinates{runID: RunIDFromContext(spanCtx)}
@@ -729,6 +764,8 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 
 	for _, hm := range submission.History {
 		runtime := hm.Runtime
+		runtime.FileContextProjected = false
+		runtime.FileContextProtected = false
 		if consumer != nil && runtime.Source.Kind == llm.SourcePendingRunInput {
 			runtime = consumer.transcriptMetadata(0, hm.ReceiptOutcome)
 		}
@@ -756,10 +793,7 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 	}
 	if len(messages) == 0 || messages[len(messages)-1].Role != llm.RoleUser || messages[len(messages)-1].Content != submission.Content {
 		message := llm.Message{Role: llm.RoleUser, Content: submission.Content}
-		if resolverBacked {
-			// Resolver-backed requests are compacted only after the final filtered
-			// tools and the active candidate's protocol envelope are known.
-		} else if consumer != nil {
+		if consumer != nil {
 			message.Runtime = consumer.transcriptMetadata(0, "")
 		}
 		messages = append(messages, message)
@@ -785,6 +819,8 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 	}
 
 	var toolSearchPromotions toolSearchPromotionState
+	var stableDiscoveries stableToolDiscoveries
+	var stableDiscoveryRetry, stableDiscoveryFeedbackPending bool
 	var rankedToolDefs []tools.ToolDefinition
 	var windowInputs []string
 	var windowAnchor string
@@ -801,6 +837,14 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 	recoveryInputGeneration := 0
 	var recoveryMismatch *tools.PreparedEditMismatchEvidence
 	var recoveryRead *tools.PreparedReadEvidence
+	var historyResults *historyResultProjection
+	historyCatalogVersion := -1
+	var verification verificationEvidence
+	var adaptive adaptiveThinkingState
+	adaptiveEnabled := l.adaptiveThinking && l.thinkingConfig == nil
+	if adaptiveEnabled {
+		adaptive.level = initialThinkingLevel(submission.Content, submission.History, l.promptOpts.ManagedChild)
+	}
 	for iter := 0; l.maxIterations < 0 || iter < l.maxIterations; iter++ {
 		if err := spanCtx.Err(); err != nil {
 			span.SetStatus(tracing.SpanStatusError, err.Error())
@@ -893,7 +937,6 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 			toolCatalogVersion = version
 			setModelSchemas()
 			toolSearchPromotions.clear()
-			searchTool = toolRankingProvider(toolDefs)
 			promptProjected = false
 			windowQueryReady = false
 		}
@@ -906,7 +949,15 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 			searchQuery += "\n" + submission.Content
 		}
 		searchCtx := tools.WithToolSearchCatalog(spanCtx, toolDefs, toolCatalogVersion, toolCatalogVersioned)
+		searchCtx = tools.WithStableToolSearch(searchCtx, nil)
 		visibleToolDefs := toolDefs
+		if stablePrefix {
+			visibleToolDefs = stableCatalog.visible
+			searchCtx = tools.WithToolSearchCatalog(searchCtx, stableCatalog.searchable, toolCatalogVersion, toolCatalogVersioned)
+			if stableCatalog.search != nil && !recoveryWindow {
+				searchCtx = tools.WithStableToolSearch(searchCtx, registry)
+			}
+		}
 		filtering := filterTools()
 		if filtering {
 			if toolInputGeneration == 0 && !l.promptOpts.ManagedChild {
@@ -958,7 +1009,19 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 			promptProjected = true
 		}
 
-		if consumer != nil {
+		historyRequest := historyResultRequestForCatalog(historyResults, registry, toolCatalogVersion, visibleToolDefs)
+		if historyRequest != nil && (historyResults == nil || historyCatalogVersion != toolCatalogVersion) {
+			historyResults = newHistoryResultProjection()
+			if consumer != nil && consumer.source != nil {
+				historyResults.scope = consumer.binding.SessionID + "\x00" + consumer.source.BranchID
+			}
+			historyRequest.state = historyResults
+			historyCatalogVersion = toolCatalogVersion
+		}
+		if historyRequest != nil || resolverBacked && tools.FileContextReadsAvailable(spanCtx) {
+			// Candidate admission and the legacy projected view price the request
+			// before attempting destructive context compaction.
+		} else if consumer != nil {
 			compacted, compactedSubmissionIndex, compactErr := preflightDurableRequest(spanCtx, messages, consumer, compactor, estimator, maxTokens, currentSubmissionIndex)
 			if compactErr != nil {
 				span.SetStatus(tracing.SpanStatusError, compactErr.Error())
@@ -998,6 +1061,7 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		eventCoordinates = iterationCoordinates
 		iterationCtx := withAgentEventCoordinates(searchCtx, iterationCoordinates)
 		iterationCtx = tools.WithToolSearchPromotionObserver(iterationCtx, nil)
+		iterationCtx = withHistoryResultRequest(iterationCtx, historyRequest)
 		if selectionSource != nil {
 			iterationCtx = llm.WithCandidateSelectionSource(iterationCtx, selectionSource)
 		}
@@ -1009,20 +1073,49 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 			}
 			iterationCtx = context.WithValue(iterationCtx, editLoopRecoveryControlKey{}, control)
 		}
+		if stableDiscoveryFeedbackPending {
+			control := llm.Message{
+				Role:    llm.RoleSystem,
+				Content: stableToolSearchFeedback,
+				Runtime: llm.RuntimeMetadata{Source: llm.SourceRef{Kind: llm.SourceEphemeral}},
+			}
+			iterationCtx = context.WithValue(iterationCtx, stableToolSearchFeedbackKey{}, control)
+			stableDiscoveryFeedbackPending = false
+		}
 		if recoveryMismatch != nil && recoveryRead != nil {
 			iterationCtx = tools.WithPreparedEditRecoveryGate(iterationCtx, recoveryMismatch, recoveryRead)
 		}
 		var resp *llm.Message
 		var err error
-		iterOpts := buildToolOpts(visibleModelSchemas, l.thinkingConfig)
 		waitScope := quietWaitScope(iterationCtx, toolInputGeneration, toolCatalogVersion)
 		generationCtx := iterationCtx
 		if resolverBacked && toolCatalogVersioned && !recoveryWindow && previousQuietWait != nil &&
 			slices.ContainsFunc(visibleModelSchemas, func(def llm.ToolDefinition) bool { return def.Name == tools.ProcessSessionToolName }) {
 			generationCtx = previousQuietWait.permit(iterationCtx, registry, waitScope, &quietWaitRepeats)
 		}
+		verificationStatus := verification.statusCode()
+		verificationOpen := verificationStatus == VerificationFailed || verificationStatus == VerificationUnknown
+		if verificationOpen {
+			generationCtx = context.WithValue(generationCtx, verificationControlKey{}, verification.feedback())
+		}
+		if verificationOpen || stablePrefix {
+			generationCtx = context.WithValue(generationCtx, deferredAssistantContentKey{}, true)
+		}
+		thinking := l.thinkingConfig
+		if adaptiveEnabled {
+			if toolInputGeneration > 0 {
+				adaptive.raise(classifyThinkingInput(latestToolInput, l.promptOpts.ManagedChild))
+			}
+			if verificationOpen || recoveryWindow {
+				adaptive.raise(llm.ThinkingHigh)
+			}
+			selected := llm.ThinkingConfigForLevel(adaptive.level)
+			thinking = &selected
+			logger.Debug("core.loop.adaptive_thinking", "level", selected.Level, "iteration", iter)
+		}
+		iterOpts := buildToolOpts(visibleModelSchemas, thinking)
 		previousQuietWait = nil
-		if resolverBacked {
+		if resolverBacked || historyRequest != nil {
 			var compactedMessages []llm.Message
 			resp, compactedMessages, currentSubmissionIndex, err = l.generateWithPreparedContinuation(
 				generationCtx, model, messages, currentSubmissionIndex, iterOpts, es, logger,
@@ -1033,7 +1126,7 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 				messages = compactedMessages
 			}
 		} else {
-			resp, err = l.generateWithContinuationAndCompaction(iterationCtx, model, messages, iterOpts, es, logger, consumer, compactor, estimator, maxTokens)
+			resp, err = l.generateWithContinuationAndCompaction(generationCtx, model, messages, iterOpts, es, logger, consumer, compactor, estimator, maxTokens)
 		}
 		if err != nil {
 			repeated := soleRepeatedResponse(err)
@@ -1073,6 +1166,39 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		if fenceErr := CheckRunGeneration(iterationCtx); fenceErr != nil {
 			return CanonicalRunResult{Events: events, Transcript: transcript}, toolOutcomeUnknownError{cause: fenceErr}
 		}
+		if verificationOpen {
+			if len(resp.ToolCalls) > 0 {
+				// Retain the authorized repair calls and their usage. Candidate
+				// text could claim completion while checks are still open.
+				resp.Content = ""
+				resp.ContentBlocks = nil
+			} else {
+				rejected := AgentEvent{Kind: EventKindVerificationRejected, Timestamp: time.Now(), Usage: resp.Usage, IsError: true, VerificationStatus: verificationStatus}
+				if cancelErr := iterationCtx.Err(); cancelErr != nil {
+					sendEvent(rejected)
+					sendEvent(errEvent(cancelErr))
+					return CanonicalRunResult{Events: events, Transcript: transcript}, cancelErr
+				}
+				moreIterations := !recoveryWindow && (l.maxIterations < 0 || iter+1 < l.maxIterations)
+				if moreIterations && (len(l.steerCh) > 0 || len(l.followUpCh) > 0) {
+					sendEvent(rejected)
+					continue
+				}
+				firstLine, partial, _ := strings.Cut(strings.TrimSpace(resp.Content), "\n")
+				explicitUnresolved := strings.TrimSpace(firstLine) == verificationUnresolved && strings.TrimSpace(partial) != ""
+				if !explicitUnresolved && !verification.repairUsed && moreIterations {
+					verification.repairUsed = true
+					logger.Info("core.loop.verification_repair", "iteration", iter)
+					sendEvent(rejected)
+					continue
+				}
+				resp.Content = "Verification remains unresolved.\n\n" + verification.status()
+				resp.ContentBlocks = nil
+				if explicitUnresolved {
+					resp.Content += "\n\n" + strings.TrimSpace(partial)
+				}
+			}
+		}
 		if err := validateCompleteToolCalls(resp.ToolCalls); err != nil {
 			span.SetStatus(tracing.SpanStatusError, err.Error())
 			sendEvent(errEvent(err))
@@ -1084,16 +1210,38 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 			sendEvent(errEvent(err))
 			return CanonicalRunResult{Events: events, Transcript: transcript}, err
 		}
-		if metadata, pinned := RunGenerationMetadataFromContext(iterationCtx); pinned && metadata.GenerationID != "" && len(resp.ToolCalls) > 0 {
+		if metadata, pinned := RunGenerationMetadataFromContext(iterationCtx); (stablePrefix || pinned && metadata.GenerationID != "") && len(resp.ToolCalls) > 0 {
 			declared := make(map[string]bool, len(visibleModelSchemas))
 			for _, definition := range visibleModelSchemas {
 				declared[definition.Name] = true
 			}
 			for _, call := range resp.ToolCalls {
 				if !declared[call.Name] {
-					return CanonicalRunResult{Events: events, Transcript: transcript}, fmt.Errorf("core: tool %q was not disclosed in this model request", call.Name)
+					err := fmt.Errorf("core: tool %q was not disclosed in this model request", call.Name)
+					if stablePrefix {
+						sendEvent(AgentEvent{Kind: EventKindToolRouteRejected, Timestamp: time.Now(), Usage: resp.Usage, IsError: true})
+					}
+					return CanonicalRunResult{Events: events, Transcript: transcript}, err
 				}
 			}
+		}
+		if stableCatalog.search != nil && !recoveryWindow {
+			var canonicalCalls []llm.ToolCall
+			iterationCtx, canonicalCalls, err = stableDiscoveries.route(iterationCtx, stableCatalog, registry, resp.ToolCalls)
+			if err != nil {
+				retry := errors.Is(err, errStableToolDiscoveryRequired) && !stableDiscoveryRetry && (l.maxIterations < 0 || iter+1 < l.maxIterations)
+				logger.Warn("core.loop.tool_route_rejected", "iteration", iter, "retry", retry, "err", err)
+				sendEvent(AgentEvent{Kind: EventKindToolRouteRejected, Timestamp: time.Now(), Usage: resp.Usage, IsError: true})
+				if retry {
+					stableDiscoveryRetry = true
+					stableDiscoveryFeedbackPending = true
+					continue
+				}
+				span.SetStatus(tracing.SpanStatusError, err.Error())
+				sendEvent(errEvent(err))
+				return CanonicalRunResult{Events: events, Transcript: transcript}, err
+			}
+			resp.ToolCalls = canonicalCalls
 		}
 		if len(resp.ToolCalls) > 0 && iterationCoordinates.runID != "" {
 			iterationCoordinates.assistantTranscriptOrdinal = &assistantOrdinal
@@ -1126,8 +1274,11 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		// call responses (empty content but non-empty ToolCalls) must also
 		// emit a message event so they enter history and subsequent turns
 		// retain tool call context.
-		if resp.Content != "" || len(resp.ToolCalls) > 0 {
-			sendEvent(AgentEvent{Kind: "message", Content: resp.Content, Timestamp: time.Now(), Usage: resp.Usage, ToolCalls: resp.ToolCalls})
+		if len(resp.ToolCalls) > 0 {
+			verificationStatus = ""
+		}
+		if resp.Content != "" || len(resp.ToolCalls) > 0 || verificationStatus != "" {
+			sendEvent(AgentEvent{Kind: "message", Content: resp.Content, Timestamp: time.Now(), Usage: resp.Usage, ToolCalls: resp.ToolCalls, VerificationStatus: verificationStatus})
 		}
 
 		if len(resp.ToolCalls) == 0 {
@@ -1146,7 +1297,13 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 				iterationCtx, resp.ToolCalls, registry, toolCatalogVersion, toolDefs, visibleToolDefs, disclosure,
 			)
 		}
+		if stableCatalog.search != nil && !recoveryWindow {
+			iterationCtx = stableDiscoveries.observe(iterationCtx, stableCatalog, registry, resp.ToolCalls)
+		}
 		postToolSourceStart := len(transcript)
+		var processEvidence verificationProcessBatch
+		iterationCtx = context.WithValue(iterationCtx, verificationProcessBatchKey{}, &processEvidence)
+		iterationCtx = tools.WithLocalCommandObserver(iterationCtx, processEvidence.capture)
 		if consumer != nil {
 			consumer.completedTools = map[string]completedToolAction{}
 		} else {
@@ -1360,6 +1517,10 @@ func (l *LoopAgent) RunCanonical(ctx context.Context, submission Submission, str
 		if mergeSearchBatch != nil {
 			mergeSearchBatch()
 		}
+		if adaptiveEnabled {
+			adaptive.observe(transcript[postToolSourceStart:])
+		}
+		verification.observe(transcript[postToolSourceStart:], &processEvidence, l.executionMode == ExecutionModeParallel && len(resp.ToolCalls) > 1)
 		if recoveryWindow {
 			if consumer == nil || recoveryMismatch == nil || len(resp.ToolCalls) != 1 || len(transcript) != postToolSourceStart+1 {
 				err := errors.New("core: edit recovery did not produce one correlated read receipt")
@@ -1420,7 +1581,7 @@ func preflightDurableRequest(
 	maxTokens int,
 	currentSubmissionIndex int,
 ) ([]llm.Message, int, error) {
-	items := messagesToTurnItems(messages)
+	items := borrowedMessageTurnItems(messages)
 	if err := consumer.validateDurableRequest(items); err != nil {
 		return nil, currentSubmissionIndex, err
 	}
@@ -1502,7 +1663,7 @@ func stageDurableRequestAt(
 	maxTokens int,
 	currentSubmissionIndex int,
 ) ([]llm.Message, int, func() error, error) {
-	items := messagesToTurnItems(messages)
+	items := borrowedMessageTurnItems(messages)
 	if err := consumer.validateDurableRequest(items); err != nil {
 		return nil, currentSubmissionIndex, nil, err
 	}
@@ -1571,13 +1732,12 @@ func preflightNonDurableRequest(
 	if currentSubmissionIndex < 0 || currentSubmissionIndex >= len(messages) {
 		return nil, currentSubmissionIndex, compaction.CompactResult{}, errCurrentSubmissionNotPreserved
 	}
-	items := messagesToTurnItems(messages)
+	items := borrowedMessageTurnItems(messages)
 	items, err := compaction.NormalizeToolCallGroups(items)
 	if err != nil {
 		return nil, currentSubmissionIndex, compaction.CompactResult{}, err
 	}
 	currentSubmissionID := items[currentSubmissionIndex].ID
-	currentSubmission := cloneLLMMessage(messages[currentSubmissionIndex])
 	compacted, result, err := midTurnCompactor.CompactIfNeeded(ctx, items, maxTokens, estimator, withIsolatedCompactorInput(compactor))
 	if err != nil {
 		return nil, currentSubmissionIndex, result, err
@@ -1603,7 +1763,7 @@ func preflightNonDurableRequest(
 		return nil, currentSubmissionIndex, result, errCurrentSubmissionNotPreserved
 	}
 	compactedMessages := turnItemsToMessages(compactedItems)
-	if !reflect.DeepEqual(currentSubmission, compactedMessages[compactedSubmissionIndex]) {
+	if !reflect.DeepEqual(cloneLLMMessage(messages[currentSubmissionIndex]), compactedMessages[compactedSubmissionIndex]) {
 		return nil, currentSubmissionIndex, result, errCurrentSubmissionNotPreserved
 	}
 	return compactedMessages, compactedSubmissionIndex, result, nil
@@ -1683,6 +1843,9 @@ func validateCompleteToolCalls(calls []llm.ToolCall) error {
 	seen := make(map[string]struct{}, len(calls))
 	var payloadBytes int
 	for _, call := range calls {
+		if call.ViaToolInvoke {
+			return errors.New("core: model output contains host tool routing metadata")
+		}
 		if call.ID == "" || call.Name == "" {
 			return errors.New("core: tool call is missing its ID or name")
 		}
@@ -1775,11 +1938,21 @@ func hasUnknownToolOutcome(err error) bool {
 // mid-turn compaction pipeline. Tool-result messages are mapped to the
 // TurnItem.ToolResult field so compactors (e.g. MicroCompactor) can replace
 // them with placeholders.
-func messagesToTurnItems(msgs []llm.Message) []compaction.TurnItem {
-	canonical := make([]AgentMessage, len(msgs))
-	finishReasons := make([]string, len(msgs))
-	for i, message := range msgs {
-		canonical[i] = AgentMessage{
+func messagesToTurnItems(messages []llm.Message) []compaction.TurnItem {
+	items := borrowedMessageTurnItems(messages)
+	for i := range items {
+		items[i] = cloneCompactionTurnItem(items[i])
+	}
+	return items
+}
+
+// borrowedMessageTurnItems gives preflight its own item storage. Nested values
+// remain read-only until an isolated copy is passed to the compactor.
+func borrowedMessageTurnItems(messages []llm.Message) []compaction.TurnItem {
+	items := make([]compaction.TurnItem, len(messages))
+	var targets map[string]string
+	for i, message := range messages {
+		items[i] = newMessageTurnItem(i, AgentMessage{
 			Role:           string(message.Role),
 			Content:        message.Content,
 			ContentBlocks:  message.ContentBlocks,
@@ -1789,10 +1962,15 @@ func messagesToTurnItems(msgs []llm.Message) []compaction.TurnItem {
 			ToolName:       message.Name,
 			ReceiptOutcome: message.Runtime.ReceiptOutcome,
 			Runtime:        message.Runtime,
+		}, message.FinishReason)
+		if message.Role == llm.RoleTool {
+			target, routed := targets[message.ToolCallID]
+			items[i].ProviderToolInvokeReceipt = routed && target == message.Name
+		} else {
+			targets = stableToolReceiptTargets(message)
 		}
-		finishReasons[i] = message.FinishReason
 	}
-	return agentMessagesToTurnItemsWithFinish(canonical, finishReasons)
+	return items
 }
 
 func cloneLLMMessage(message llm.Message) llm.Message {
@@ -1810,51 +1988,48 @@ func cloneLLMMessage(message llm.Message) llm.Message {
 // agentMessagesToTurnItems retains source metadata while preparing the
 // canonical Agent history for a durable request preflight.
 func agentMessagesToTurnItems(messages []AgentMessage) []compaction.TurnItem {
-	return agentMessagesToTurnItemsWithFinish(messages, nil)
-}
-
-func agentMessagesToTurnItemsWithFinish(messages []AgentMessage, finishReasons []string) []compaction.TurnItem {
-	canonical := cloneAgentMessages(messages)
-	items := make([]compaction.TurnItem, len(canonical))
-	for i, message := range canonical {
-		item := compaction.TurnItem{
-			ID:             fmt.Sprintf("msg-%d", i),
-			Role:           string(message.Role),
-			ContentBlocks:  message.ContentBlocks,
-			Usage:          message.Usage,
-			ToolCalls:      message.ToolCalls,
-			ToolCallID:     message.ToolCallID,
-			ToolName:       message.ToolName,
-			ReceiptOutcome: message.ReceiptOutcome,
-			Runtime:        message.Runtime,
-		}
-		if i < len(finishReasons) {
-			item.FinishReason = finishReasons[i]
-		}
-		if message.Role == compaction.RoleTool {
-			item.ToolResult = message.Content
-		} else {
-			item.Content = message.Content
-		}
-		if message.Role == compaction.RoleUser {
-			sourceKind := message.Runtime.Source.Kind
-			if sourceKind == llm.SourceRunSummary {
-				item.IsCompaction = true
-			} else if sourceKind == llm.SourcePriorPublished {
-				if raw, ok := compaction.UnwrapUntrustedSummaryContext(item.Content); ok {
-					item.Content = raw
-					item.IsCompaction = true
-				}
-			}
-			if item.IsCompaction {
-				if raw, ok := compaction.UnwrapUntrustedSummaryContext(item.Content); ok {
-					item.Content = raw
-				}
-			}
-		}
-		items[i] = item
+	items := make([]compaction.TurnItem, len(messages))
+	for i, message := range messages {
+		items[i] = newMessageTurnItem(i, cloneAgentMessage(message), "")
 	}
 	return items
+}
+
+func newMessageTurnItem(i int, message AgentMessage, finishReason string) compaction.TurnItem {
+	item := compaction.TurnItem{
+		ID:             "msg-" + strconv.Itoa(i),
+		Role:           message.Role,
+		ContentBlocks:  message.ContentBlocks,
+		Usage:          message.Usage,
+		ToolCalls:      message.ToolCalls,
+		ToolCallID:     message.ToolCallID,
+		ToolName:       message.ToolName,
+		ReceiptOutcome: message.ReceiptOutcome,
+		Runtime:        message.Runtime,
+		FinishReason:   finishReason,
+	}
+	if message.Role == compaction.RoleTool {
+		item.ToolResult = message.Content
+	} else {
+		item.Content = message.Content
+	}
+	if message.Role == compaction.RoleUser {
+		sourceKind := message.Runtime.Source.Kind
+		if sourceKind == llm.SourceRunSummary {
+			item.IsCompaction = true
+		} else if sourceKind == llm.SourcePriorPublished {
+			if raw, ok := compaction.UnwrapUntrustedSummaryContext(item.Content); ok {
+				item.Content = raw
+				item.IsCompaction = true
+			}
+		}
+		if item.IsCompaction {
+			if raw, ok := compaction.UnwrapUntrustedSummaryContext(item.Content); ok {
+				item.Content = raw
+			}
+		}
+	}
+	return item
 }
 
 // turnItemsToMessages converts compacted items back to model history. Summary
@@ -1926,12 +2101,29 @@ func (l *LoopAgent) streamGenerateWithPreparedBudget(
 		return nil, &RequestEnvelopeError{Reason: "prepared generation options cannot be copied for dispatch", Cause: err}
 	}
 	ctx = llm.WithPreparedRequestPlan(ctx, plan)
-	return l.streamGenerateWithBudget(ctx, model, plan.Messages(), []llm.Option{option}, es, budget, publishIncremental)
+	return l.streamGenerateProviderView(ctx, model, plan.Messages(), []llm.Option{option}, es, budget, publishIncremental)
 }
 
 func (l *LoopAgent) streamGenerateWithBudget(ctx context.Context, model llm.BaseChatModel, messages []llm.Message, toolOpts []llm.Option, es EventStream, budget *guardedStreamBudget, publishIncremental bool) (*llm.Message, error) {
+	if _, prepared := llm.PreparedRequestPlanFromContext(ctx); !prepared {
+		messages = projectIncrementalFileReads(ctx, messages)
+	}
+	return l.streamGenerateProviderView(ctx, model, messages, toolOpts, es, budget, publishIncremental)
+}
+
+// A candidate may be rejected at completion or during tool routing. Keep it
+// out of the live stream until RunCanonical can publish the accepted message.
+type deferredAssistantContentKey struct{}
+
+func (l *LoopAgent) streamGenerateProviderView(ctx context.Context, model llm.BaseChatModel, messages []llm.Message, toolOpts []llm.Option, es EventStream, budget *guardedStreamBudget, publishIncremental bool) (*llm.Message, error) {
+	publishIncremental = publishIncremental && ctx.Value(deferredAssistantContentKey{}) == nil
+	if l.projectPromptCheck != nil {
+		if err := l.projectPromptCheck(ctx); err != nil {
+			return nil, &RequestEnvelopeError{Reason: "project prompt scope is no longer current", Cause: err}
+		}
+	}
 	streamCtx, cancel := context.WithCancelCause(ctx)
-	ch, err := model.Stream(streamCtx, messages, toolOpts...)
+	ch, err := model.Stream(streamCtx, projectStableToolHistory(messages), toolOpts...)
 	if err != nil {
 		cause := context.Cause(ctx)
 		if cause == nil {
@@ -2095,6 +2287,7 @@ func (l *LoopAgent) streamGenerateWithBudget(ctx context.Context, model llm.Base
 		}
 	}
 	cancel(nil)
+	acceptIncrementalFileReads(ctx, messages)
 	return response, nil
 }
 
@@ -2261,8 +2454,17 @@ func (l *LoopAgent) generateWithContinuationAndCompactionState(
 
 		// Build a continuation conversation: the original messages plus the
 		// partial assistant response so the model picks up where it left off.
-		contMsgs := make([]llm.Message, len(messages), len(messages)+1)
-		copy(contMsgs, messages)
+		continuationHistory := projectIncrementalFileReads(ctx, messages)
+		if request := historyResultRequestFrom(ctx); request != nil {
+			continuationHistory = request.state.project(ctx, continuationHistory, request.allowed, false, 0, estimator).messages
+		}
+		contMsgs := make([]llm.Message, len(continuationHistory), len(continuationHistory)+1)
+		copy(contMsgs, continuationHistory)
+		if control, ok := ctx.Value(stableToolSearchFeedbackKey{}).(llm.Message); ok {
+			contMsgs = append(contMsgs, control)
+		} else if control, ok := ctx.Value(verificationControlKey{}).(llm.Message); ok {
+			contMsgs = append(contMsgs, control)
+		}
 		contMsgs = append(contMsgs, llm.Message{
 			Role:         llm.RoleAssistant,
 			Content:      resp.Content,
@@ -2277,7 +2479,7 @@ func (l *LoopAgent) generateWithContinuationAndCompactionState(
 		if operationErr != nil {
 			return nil, operationErr
 		}
-		contResp, contErr := l.streamGenerateWithBudget(contCtx, model, contMsgs, isolateToolOptions(toolOpts), es, budget, !guarded)
+		contResp, contErr := l.streamGenerateProviderView(contCtx, model, contMsgs, isolateToolOptions(toolOpts), es, budget, !guarded)
 		if contErr != nil {
 			return nil, fmt.Errorf("core: continuation %d failed: %w", attempt+1, contErr)
 		}
@@ -2345,7 +2547,7 @@ func (l *LoopAgent) generateWithContinuationAndCompactionState(
 		if candidateBytes > guard.MaxCandidateBytes() {
 			return nil, fmt.Errorf("core: guarded response payload exceeds %d-byte candidate limit", guard.MaxCandidateBytes())
 		}
-		if es != nil && resp.Content != "" {
+		if es != nil && resp.Content != "" && ctx.Value(deferredAssistantContentKey{}) == nil {
 			budget.visible = true
 			_ = es.Send(stampAgentEvent(agentEventCoordinatesFromContext(ctx), AgentEvent{Kind: "message", Content: resp.Content, Timestamp: time.Now(), Incremental: true})) //nolint:errcheck
 		}
@@ -2517,7 +2719,7 @@ func (l *LoopAgent) repairFinalPIIGuardDenial(
 	if err := CheckRunGeneration(ctx); err != nil {
 		return nil, err
 	}
-	if es != nil && response.Content != "" {
+	if es != nil && response.Content != "" && ctx.Value(deferredAssistantContentKey{}) == nil {
 		_ = es.Send(stampAgentEvent(agentEventCoordinatesFromContext(ctx), AgentEvent{Kind: "message", Content: response.Content, Timestamp: time.Now(), Incremental: true})) //nolint:errcheck
 	}
 	return response, nil
@@ -2547,6 +2749,15 @@ func (l *LoopAgent) runMainProviderOperation(
 	var requestPlan *llm.PreparedRequestPlan
 	var selectionSource llm.CandidateSelectionSource
 	var staleSelectionRetries int
+	historyRequest := historyResultRequestFrom(ctx)
+	var legacyView historyResultView
+	control, hasControl := ctx.Value(editLoopRecoveryControlKey{}).(llm.Message)
+	if !hasControl {
+		control, hasControl = ctx.Value(stableToolSearchFeedbackKey{}).(llm.Message)
+	}
+	if !hasControl {
+		control, hasControl = ctx.Value(verificationControlKey{}).(llm.Message)
+	}
 	if operationActive {
 		var err error
 		requestBase, err = newPreparedRequestBase(toolOpts)
@@ -2554,9 +2765,8 @@ func (l *LoopAgent) runMainProviderOperation(
 			return nil, currentMessages, currentSubmissionIndex, nil, err
 		}
 		requestBase.multimodalTokensPerItemReserve = multimodalTokensPerItemReserve
-		if recovery, ok := ctx.Value(editLoopRecoveryControlKey{}).(llm.Message); ok {
-			recoveryCopy := recovery
-			requestBase.recoveryControl = &recoveryCopy
+		if hasControl {
+			requestBase.recoveryControl = &control
 		}
 		proposal, proposalErr := initialMainCandidateProposal(ctx, model)
 		if proposalErr != nil {
@@ -2573,6 +2783,19 @@ func (l *LoopAgent) runMainProviderOperation(
 		ctx = llm.WithPreparedRequestPlan(ctx, requestPlan)
 	} else {
 		toolOpts = isolateToolOptions(toolOpts)
+		legacyView.messages = currentMessages
+		if historyRequest != nil {
+			var err error
+			var legacyControl *llm.Message
+			if hasControl {
+				legacyControl = &control
+			}
+			legacyView, currentMessages, currentSubmissionIndex, err = prepareLegacyHistoryResultRequest(ctx, historyRequest, currentMessages,
+				currentSubmissionIndex, consumer, midTurnCompactor, compactor, estimator, maxTokens, multimodalTokensPerItemReserve, legacyControl)
+			if err != nil {
+				return nil, currentMessages, currentSubmissionIndex, nil, err
+			}
+		}
 	}
 	runSchedule := func(operationCtx context.Context, dispatchModel llm.BaseChatModel) error {
 		for {
@@ -2582,7 +2805,15 @@ func (l *LoopAgent) runMainProviderOperation(
 			if requestPlan != nil {
 				candidate, callErr = l.streamGenerateWithPreparedBudget(operationCtx, dispatchModel, requestPlan, es, attemptBudget, !guarded)
 			} else {
-				candidate, callErr = l.streamGenerateWithBudget(operationCtx, dispatchModel, currentMessages, toolOpts, es, attemptBudget, !guarded)
+				requestMessages := legacyView.messages
+				if hasControl {
+					requestMessages = (preparedRequestBase{recoveryControl: &control}).projectedMessages(requestMessages)
+				}
+				if historyRequest != nil {
+					candidate, callErr = l.streamGenerateProviderView(operationCtx, dispatchModel, requestMessages, toolOpts, es, attemptBudget, !guarded)
+				} else {
+					candidate, callErr = l.streamGenerateWithBudget(operationCtx, dispatchModel, requestMessages, toolOpts, es, attemptBudget, !guarded)
+				}
 			}
 			if callErr == nil {
 				if candidate == nil {
@@ -2590,6 +2821,14 @@ func (l *LoopAgent) runMainProviderOperation(
 				}
 				response = candidate
 				successfulBudget = attemptBudget
+				if historyRequest != nil {
+					if requestPlan == nil {
+						historyRequest.state.accept(legacyView)
+					} else {
+						historyRequest.acceptPrepared(requestPlan)
+					}
+					historyRequest.state.observeCache(requestPlan, candidate.Usage)
+				}
 				return nil
 			}
 			if attemptBudget.assistantText {
@@ -2859,6 +3098,33 @@ func (l *LoopAgent) recoverPreparedOverflowAttempt(
 	// before either publishing its projection or attempting another dispatch.
 	failedEstimate := failedPlan.Estimate()
 	target := min(failedEstimate.MessageBudget, failedEstimate.AccountedMessages.Tokens-1)
+	recoveryCtx := llm.WithCandidateProposal(ctx, proposal)
+	if request := historyResultRequestFrom(ctx); request != nil {
+		// Try another request-only reduction before committing a new durable
+		// summary. The retry target is below the actual rejected request.
+		presentation := projectIncrementalFileReads(recoveryCtx, messages)
+		raw, err := prepareRequestPlanFromFileView(recoveryCtx, proposal, presentation, requestBase, estimator, maxTokens)
+		if err != nil {
+			return nil, nil, currentSubmissionIndex, nil, false, err
+		}
+		projected, view, err := prepareHistoryResultPlan(recoveryCtx, request, proposal, presentation, requestBase, estimator, maxTokens, raw, target, false)
+		if err != nil {
+			return nil, nil, currentSubmissionIndex, nil, false, err
+		}
+		if projected != nil {
+			recoveryBudget := &guardedStreamBudget{}
+			response, err := l.streamGenerateWithPreparedBudget(llm.WithPreparedRequestPlan(recoveryCtx, projected), model, projected, es, recoveryBudget, false)
+			if err != nil {
+				return nil, nil, currentSubmissionIndex, nil, false, err
+			}
+			if response == nil {
+				return nil, nil, currentSubmissionIndex, nil, false, errors.New("core: overflow recovery returned a nil response")
+			}
+			request.state.accept(view)
+			request.state.observeCache(projected, response.Usage)
+			return response, messages, currentSubmissionIndex, recoveryBudget, true, nil
+		}
+	}
 	messageBudget, err := requestBase.compactionMessageBudget(target, estimator)
 	if err != nil {
 		return nil, nil, currentSubmissionIndex, nil, false, err
@@ -2870,7 +3136,6 @@ func (l *LoopAgent) recoverPreparedOverflowAttempt(
 	if err != nil {
 		return nil, nil, currentSubmissionIndex, nil, false, &RequestEnvelopeError{Reason: "overflow request compaction failed", Cause: err}
 	}
-	recoveryCtx := llm.WithCandidateProposal(ctx, proposal)
 	requestPlan, err := prepareRequestPlan(recoveryCtx, proposal, compacted, requestBase, estimator, maxTokens)
 	if err != nil {
 		return nil, nil, currentSubmissionIndex, nil, false, err
@@ -2894,6 +3159,9 @@ func (l *LoopAgent) recoverPreparedOverflowAttempt(
 	}
 	if response == nil {
 		return nil, nil, currentSubmissionIndex, nil, false, errors.New("core: overflow recovery returned a nil response")
+	}
+	if request := historyResultRequestFrom(ctx); request != nil {
+		request.state.observeCache(requestPlan, response.Usage)
 	}
 	return response, compacted, compactedIndex, recoveryBudget, true, nil
 }

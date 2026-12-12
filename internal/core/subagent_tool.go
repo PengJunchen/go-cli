@@ -145,12 +145,14 @@ func (d *DefaultSubagentDispatcher) Dispatch(ctx context.Context, task SubagentT
 	)
 
 	config := SubAgentConfig{
-		Name:         task.ID,
-		SystemPrompt: resolveSubAgentSystemPrompt(task),
-		Tools:        resolveSubAgentTools(task),
-		Model:        task.Model,
-		MaxTurns:     task.MaxTurns,
-		ContextMode:  task.ContextMode,
+		Name:               task.ID,
+		SystemPrompt:       resolveSubAgentSystemPrompt(task),
+		Role:               task.Role,
+		CustomSystemPrompt: task.SystemPrompt != "",
+		Tools:              resolveSubAgentTools(task),
+		Model:              task.Model,
+		MaxTurns:           task.MaxTurns,
+		ContextMode:        task.ContextMode,
 	}
 	sub, err := d.factory.Create(ctx, task.ID, config)
 	if err != nil {
@@ -265,13 +267,15 @@ func (d *DefaultSubagentDispatcher) ParallelDispatch(ctx context.Context, tasks 
 	for i, task := range tasks {
 		starts[i] = time.Now()
 		config := SubAgentConfig{
-			workspaceGroup: workspaceGroup,
-			Name:           task.ID,
-			SystemPrompt:   resolveSubAgentSystemPrompt(task),
-			Tools:          resolveSubAgentTools(task),
-			Model:          task.Model,
-			MaxTurns:       task.MaxTurns,
-			ContextMode:    task.ContextMode,
+			workspaceGroup:     workspaceGroup,
+			Name:               task.ID,
+			SystemPrompt:       resolveSubAgentSystemPrompt(task),
+			Role:               task.Role,
+			CustomSystemPrompt: task.SystemPrompt != "",
+			Tools:              resolveSubAgentTools(task),
+			Model:              task.Model,
+			MaxTurns:           task.MaxTurns,
+			ContextMode:        task.ContextMode,
 		}
 		subs[i], createErrs[i] = d.factory.Create(ctx, task.ID, config)
 	}

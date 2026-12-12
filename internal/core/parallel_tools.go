@@ -248,6 +248,9 @@ func executeSingleToolRegisteredWithImages(ctx context.Context, tr tools.ToolReg
 	}
 	dispatched = true
 	result, err := def.Execute(ctx, call)
+	if tools.IsStockNonMutatingTool(def) {
+		recordVerificationNonMutating(ctx, call.ID, call.Name)
+	}
 	if err != nil {
 		return "", false, nil, err
 	}

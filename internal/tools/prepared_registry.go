@@ -62,6 +62,9 @@ func (r *MiddlewareToolRegistry) prepareToolCallWithStreamSink(ctx context.Conte
 	if proxyPin != nil && (snapshot.identity != proxyPin.identity || snapshot.generations.Registry != proxyPin.registryGeneration) {
 		return nil, ErrPreparedProxyRegistrationStale
 	}
+	if err := r.validateToolCatalogPin(ctx, call, snapshot); err != nil {
+		return nil, err
+	}
 	if attestedSink != nil {
 		if _, ok := snapshot.definition.(StreamingBashTool); !ok {
 			return nil, ErrPreparedInvocationUnavailable

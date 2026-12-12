@@ -69,6 +69,7 @@ type REPLSession struct {
 	providerName     string
 	maxTokens        int
 	thinkingLevel    llm.ThinkingLevel
+	thinkingExplicit bool
 	thinkingFlag     string
 	verboseFlag      bool
 	resumeFlag       bool
@@ -326,6 +327,7 @@ func (s *REPLSession) parseFlags() error {
 	}
 	s.maxTokens = maxTokensFlag
 	s.thinkingLevel = thinkingLevel
+	s.thinkingExplicit = thinkingExplicit
 	s.thinkingFlag = thinkingFlag
 	s.verboseFlag = verboseFlag
 	s.resumeFlag = resumeFlag
@@ -386,7 +388,9 @@ func (s *REPLSession) setupAgent(ctx context.Context) error {
 		WithResume(s.resumeFlag),
 		WithSessionPersistence(true),
 		WithAgentName("interactive"),
-		WithThinkingLevel(s.thinkingLevel),
+	}
+	if s.thinkingExplicit {
+		assembleOpts = append(assembleOpts, WithThinkingLevel(s.thinkingLevel))
 	}
 	assembleOpts = append(assembleOpts, s.extraAssembleOptions...)
 	if durableSession != nil {

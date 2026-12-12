@@ -109,7 +109,7 @@ func (r *assemblyMCPResources) stageMCPGeneration(candidate *assemblyMCPGenerati
 // publishMCPGeneration follows the generation lock order: the caller already
 // owns DTR through update, then this method takes the owner lock while Publish
 // advances the shared fence and backing registry. It performs no network work.
-func (r *assemblyMCPResources) publishMCPGeneration(candidate *assemblyMCPGeneration, update *tools.MCPGenerationUpdate) error {
+func (r *assemblyMCPResources) publishMCPGeneration(candidate *assemblyMCPGeneration, update *tools.MCPGenerationUpdate, materialize bool) error {
 	if r == nil || candidate == nil || update == nil {
 		if update != nil {
 			update.Abort()
@@ -123,7 +123,11 @@ func (r *assemblyMCPResources) publishMCPGeneration(candidate *assemblyMCPGenera
 		r.mu.Unlock()
 		return mcp.ErrHotReloadPending
 	}
-	if err := update.Publish(); err != nil {
+	publish := update.Publish
+	if materialize {
+		publish = update.PublishMaterialized
+	}
+	if err := publish(); err != nil {
 		// A checked publication rejection must fail closed for this source. The
 		// held DTR transaction makes disabling the old generation atomic with
 		// respect to deferred materialization and ordinary registration.
