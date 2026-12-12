@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -39,9 +40,10 @@ func NewDefaultValidator() Validator {
 
 // minTemperature and maxTemperature bound the allowed model temperature.
 const (
-	minTemperature  = 0.0
-	maxTemperature  = 2.0
-	maxModelTimeout = 24 * time.Hour
+	minTemperature    = 0.0
+	maxTemperature    = 2.0
+	maxModelTimeout   = 24 * time.Hour
+	maxPreferredTools = 16
 )
 
 func validTemperature(value float64) bool {
@@ -56,6 +58,7 @@ var (
 	validTUIThemes                = []string{"", "dark", "light", "monokai", "solarized", "auto"}
 	validTUIDiffStyles            = []string{"", defaultTUIDiffStyle}
 	validLoopDetectorDispositions = []string{"", "warn", "steer", "terminate"}
+	preferredToolName             = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
 )
 
 // Validate evaluates the configuration and returns a combined error listing
@@ -87,6 +90,17 @@ func (v *DefaultValidator) Validate(cfg Config) error {
 	}
 	if cfg.Runtime.MaxPromptBytes < 0 || cfg.Runtime.MaxPromptBytes > 16<<20 {
 		errs = append(errs, "runtime max_prompt_bytes must be between 0 and 16777216")
+	}
+	if len(cfg.Runtime.PreferredTools) > maxPreferredTools {
+		errs = append(errs, fmt.Sprintf("runtime.preferred_tools can have at most %d names", maxPreferredTools))
+	} else {
+		seen := make(map[string]bool, len(cfg.Runtime.PreferredTools))
+		for index, name := range cfg.Runtime.PreferredTools {
+			if !preferredToolName.MatchString(name) || seen[name] {
+				errs = append(errs, fmt.Sprintf("runtime.preferred_tools[%d] must be a unique exact tool name", index))
+			}
+			seen[name] = true
+		}
 	}
 
 	if !validTemperature(cfg.Provider.Temperature) {

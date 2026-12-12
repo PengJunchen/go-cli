@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/pengjunchen/go-cli/internal/tracing"
 )
@@ -78,6 +82,19 @@ type ToolSearchPromotionObserver func(ToolSearchPromotion) string
 
 type toolSearchPromotionObserverKey struct{}
 type toolSearchResultCaptureKey struct{}
+type toolSearchCatalogKey struct{}
+
+type toolSearchCatalog struct {
+	definitions []ToolDefinition
+	version     int
+	versioned   bool
+}
+
+// WithToolSearchCatalog attaches the catalog selected by the host for a model
+// request. Search and ranking use this snapshot without widening the run's scope.
+func WithToolSearchCatalog(ctx context.Context, definitions []ToolDefinition, version int, versioned bool) context.Context {
+	return context.WithValue(ctx, toolSearchCatalogKey{}, toolSearchCatalog{definitions: definitions, version: version, versioned: versioned})
+}
 
 type toolSearchResultCapture struct {
 	callID            string
@@ -119,7 +136,10 @@ func recordToolSearchResults(ctx context.Context, callID string, registry ToolRe
 		matchedNames = matchedNames[:toolSearchPromotionMatchLimit]
 	}
 	capture.matchedNames = append([]string(nil), matchedNames...)
-	if versioned, ok := registry.(interface{ Version() int }); ok {
+	if catalog, ok := ctx.Value(toolSearchCatalogKey{}).(toolSearchCatalog); ok {
+		capture.registryVersion = catalog.version
+		capture.registryVersioned = catalog.versioned
+	} else if versioned, ok := registry.(interface{ Version() int }); ok {
 		capture.registryVersion = versioned.Version()
 		capture.registryVersioned = true
 	}
@@ -202,7 +222,7 @@ func (t *ToolSearchTool) Execute(ctx context.Context, call ToolCall) (*ToolResul
 		}
 	}
 
-	defs, err := t.reg.List(ctx)
+	defs, err := t.catalogDefinitions(ctx)
 	if err != nil {
 		span.SetAttributes(tracing.Attribute{Key: "success", Value: false})
 		logger.Error("tool_search.list_failed", "tool", "tool_search", "err", err)
@@ -350,10 +370,7 @@ func queryNamesTool(query, name string) bool {
 	if name == "" {
 		return false
 	}
-	identifiers := strings.FieldsFunc(query, func(r rune) bool {
-		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-')
-	})
-	for _, identifier := range identifiers {
+	for identifier := range toolQueryIdentifiers(query) {
 		if identifier == name {
 			return true
 		}
@@ -361,10 +378,225 @@ func queryNamesTool(query, name string) bool {
 	return false
 }
 
+func toolQueryIdentifiers(query string) iter.Seq[string] {
+	return strings.FieldsFuncSeq(query, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-')
+	})
+}
+
+// ToolSearchWindowQuery reuses the first request's ranking query for weak
+// follow-ups. Only the protected stock selector may use prior input this way.
+// Its catalog is the current request's scoped snapshot; the returned text is
+// for ranking and conveys no dispatch authority or search promotions.
+func ToolSearchWindowQuery(ctx context.Context, ranker TopToolsProvider, pinned, prior []string, anchor, current string) string {
+	view, ok := ranker.(interface {
+		preparedToolCore() *preparedToolDefinition
+	})
+	if !ok || (len(prior) == 0 && anchor == "") || len(current) > MaxToolWindowInputBytes || strings.TrimSpace(current) == "" {
+		return current
+	}
+	core := view.preparedToolCore()
+	if core == nil || core.pin.identity.RegistrationSource() != RegistrationSourceTrustedControl || core.pin.registryGeneration == 0 {
+		return current
+	}
+	search, ok := core.def.(*ToolSearchTool)
+	catalog, scoped := ctx.Value(toolSearchCatalogKey{}).(toolSearchCatalog)
+	if !ok || search == nil || search.reg == nil || !scoped || !synchronousToolSearchRegistry(search.reg) {
+		return current
+	}
+	names := make(map[string]bool, len(catalog.definitions))
+	for _, definition := range catalog.definitions {
+		if definition != nil {
+			name := definition.Name()
+			// An isolated name or code span is explicit. In prose, avoid giving
+			// fixed coding tools such as read a second meaning as ordinary verbs.
+			names[strings.ToLower(name)] = !slices.Contains(pinned, name) && !IsPreparedStockToolDefinition(definition, name)
+		}
+	}
+	var topics *toolTopicIndex
+	seenQueries := make(map[string]bool)
+	for i := len(prior); i >= 0; i-- {
+		query := current
+		if i < len(prior) {
+			query = prior[i]
+		}
+		if len(query) > MaxToolWindowInputBytes {
+			return current
+		}
+		if seenQueries[query] {
+			continue
+		}
+		seenQueries[query] = true
+		lower := strings.ToLower(strings.TrimSpace(query))
+		for identifier := range toolQueryIdentifiers(lower) {
+			plain, exists := names[identifier]
+			if exists && (plain || identifier == lower || strings.ContainsAny(identifier, "_-") || strings.Contains(lower, "`"+identifier+"`")) {
+				return query
+			}
+		}
+		words := toolTopicTerms(lower)
+		if len(words) == 0 {
+			continue
+		}
+		if topics == nil {
+			topics = indexToolTopics(catalog.definitions)
+		}
+		if selected, strong := topics.match(words); strong {
+			if selected >= 0 {
+				// Give the ordinary ranker the supported tool's exact name. The
+				// hint is local to ranking and is never added to a user message.
+				return query + "\n" + catalog.definitions[selected].Name()
+			}
+			return query
+		}
+	}
+	if anchor != "" {
+		return anchor
+	}
+	return current
+}
+
+const (
+	// MaxToolWindowInputBytes limits analysis of one input for window reuse.
+	// Oversized current requests still go through ordinary tool ranking.
+	MaxToolWindowInputBytes      = 32 * 1024
+	maxToolTopicDescriptionBytes = 512
+	maxSpecificToolTopicMatches  = 4
+)
+
+func toolTopicWords(text string) []string {
+	return strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+}
+
+// toolTopicTerms provides overlapping trigrams for non-Latin text so a short
+// phrase can match inside a longer word run without a language dictionary.
+func toolTopicTerms(text string) []string {
+	words := toolTopicWords(text)
+	for _, word := range words {
+		if utf8.RuneCountInString(word) == len(word) {
+			continue
+		}
+		runes := []rune(word)
+		for end := 3; end <= len(runes); end++ {
+			part := runes[end-3 : end]
+			if unicode.Is(unicode.Latin, part[0]) || unicode.Is(unicode.Latin, part[1]) || unicode.Is(unicode.Latin, part[2]) {
+				continue
+			}
+			words = append(words, string(part))
+		}
+	}
+	return words
+}
+
+type toolTopicIndex struct {
+	names     map[string][]int
+	summaries map[string][]int
+	text      []string
+}
+
+func indexToolTopics(definitions []ToolDefinition) *toolTopicIndex {
+	index := &toolTopicIndex{names: make(map[string][]int), summaries: make(map[string][]int), text: make([]string, len(definitions))}
+	for i, definition := range definitions {
+		if definition == nil || definition.Name() == "tool_search" {
+			continue
+		}
+		indexToolTopicParts(index.names, toolTopicWords(strings.ToLower(definition.Name())), i)
+		description := definition.Description()
+		description = description[:min(len(description), maxToolTopicDescriptionBytes)]
+		// Keep the signal in short tool summaries. Long argument examples
+		// or usage notes carry common vocabulary unrelated to tool choice.
+		description, _, _ = strings.Cut(description, "\n")
+		description, _, _ = strings.Cut(description, "Args:")
+		index.text[i] = strings.ToLower(description)
+		indexToolTopicParts(index.summaries, toolTopicTerms(index.text[i]), i)
+	}
+	return index
+}
+
+func indexToolTopicParts(index map[string][]int, words []string, tool int) {
+	for _, word := range words {
+		postings := index[word]
+		if len(word) >= 4 && len(postings) <= maxSpecificToolTopicMatches && (len(postings) == 0 || postings[len(postings)-1] != tool) {
+			index[word] = append(postings, tool)
+		}
+	}
+}
+
+// named matches whole tool-name components or a shorter component at the
+// beginning of a query word. The length cap bounds prefix probes for long words.
+func (topics *toolTopicIndex) named(word string) []int {
+	for size := len(word); size >= 4 && size <= 32; size-- {
+		if postings := topics.names[word[:size]]; len(postings) > 0 {
+			if len(postings) <= maxSpecificToolTopicMatches {
+				return postings
+			}
+			break
+		}
+	}
+	return nil
+}
+
+type toolTopicEvidence struct {
+	nameParts int
+	summary   int
+	nameWord  string
+	specific  bool
+}
+
+func (topics *toolTopicIndex) match(words []string) (int, bool) {
+	seen := make(map[string]bool)
+	matched := make(map[int]toolTopicEvidence)
+	for _, word := range words {
+		if seen[word] || len(word) < 4 {
+			continue
+		}
+		seen[word] = true
+		for _, tool := range topics.named(word) {
+			evidence := matched[tool]
+			evidence.nameParts++
+			evidence.nameWord = word
+			matched[tool] = evidence
+		}
+		postings := topics.summaries[word]
+		if len(postings) <= maxSpecificToolTopicMatches {
+			for _, tool := range postings {
+				evidence := matched[tool]
+				evidence.summary++
+				evidence.specific = evidence.specific || (len(postings) == 1 && utf8.RuneCountInString(word) >= 8)
+				matched[tool] = evidence
+			}
+		}
+	}
+	best, bestScore := -1, 0
+	for tool, evidence := range matched {
+		if evidence.nameParts == 1 && evidence.summary < 2 {
+			// A common verb can corroborate a single grounded name part. It
+			// cannot independently mark a domain or propose another tool.
+			for _, word := range toolTopicWords(topics.text[tool]) {
+				if len(word) >= 4 && word != evidence.nameWord && seen[word] {
+					evidence.summary = 2
+					break
+				}
+			}
+		}
+		if evidence.nameParts < 2 && evidence.summary < 2 && !evidence.specific {
+			continue
+		}
+		score := 3*evidence.nameParts + evidence.summary
+		switch {
+		case score > bestScore:
+			best, bestScore = tool, score
+		case score == bestScore:
+			best = -1
+		}
+	}
+	return best, bestScore > 0
+}
+
 // TopTools returns the top-K tools ranked by Score against the query.
 // When query is empty, returns the first K tools unsorted.
 func (t *ToolSearchTool) TopTools(ctx context.Context, query string, k int) ([]ToolDefinition, error) {
-	defs, err := t.reg.List(ctx)
+	defs, err := t.catalogDefinitions(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -395,6 +627,13 @@ func (t *ToolSearchTool) TopTools(ctx context.Context, query string, k int) ([]T
 		out[i] = scoredItems[i].def
 	}
 	return out, nil
+}
+
+func (t *ToolSearchTool) catalogDefinitions(ctx context.Context) ([]ToolDefinition, error) {
+	if catalog, ok := ctx.Value(toolSearchCatalogKey{}).(toolSearchCatalog); ok {
+		return catalog.definitions, nil
+	}
+	return t.reg.List(ctx)
 }
 
 // getStringArg returns the string value of Args[key], or "" when absent or not

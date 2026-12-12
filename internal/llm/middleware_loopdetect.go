@@ -212,6 +212,7 @@ func (m *loopDetectModel) checkLoop(fingerprint string) error {
 // Generate forwards the call and then checks the response content for a loop.
 // When a loop is detected the response is discarded and the error is returned.
 func (m *loopDetectModel) Generate(ctx context.Context, msgs []Message, opts ...Option) (*Message, error) {
+	permit := claimRepeatedResponsePermit(ctx)
 	resp, err := m.next.Generate(ctx, msgs, opts...)
 	if err != nil {
 		return nil, err
@@ -222,7 +223,10 @@ func (m *loopDetectModel) Generate(ctx context.Context, msgs []Message, opts ...
 	}
 	if err := m.checkLoop(fingerprint); err != nil {
 		markCompleteRepeatedToolResponse(err, resp.FinishReason, resp.ToolCalls)
-		return nil, err
+		if !permit.allows(ctx, err, resp.ToolCalls) {
+			return nil, err
+		}
+		m.logger.InfoContext(ctx, "loopdetection.repeated_response_permitted")
 	}
 	return resp, nil
 }
@@ -235,6 +239,7 @@ func (m *loopDetectModel) Generate(ctx context.Context, msgs []Message, opts ...
 // will detect the loop earlier.
 func (m *loopDetectModel) Stream(ctx context.Context, msgs []Message, opts ...Option) (<-chan MessageChunk, error) {
 	streamCtx, cancel := context.WithCancelCause(ctx)
+	permit := claimRepeatedResponsePermit(streamCtx)
 	ch, err := m.next.Stream(streamCtx, msgs, opts...)
 	if err != nil {
 		cancelStreamAttempt(ctx, cancel, err)
@@ -331,12 +336,15 @@ func (m *loopDetectModel) Stream(ctx context.Context, msgs []Message, opts ...Op
 		}
 		if loopErr := m.checkLoop(fingerprint); loopErr != nil {
 			markCompleteRepeatedToolResponse(loopErr, finalChunk.FinishReason, finalChunk.ToolCalls)
-			m.logger.Warn("loopdetection.stream.post_hoc",
-				"op", "loopdetection.stream.post_hoc",
-				"error", loopErr.Error(),
-			)
-			fail(loopErr, false)
-			return
+			if !permit.allows(streamCtx, loopErr, finalChunk.ToolCalls) {
+				m.logger.Warn("loopdetection.stream.post_hoc",
+					"op", "loopdetection.stream.post_hoc",
+					"error", loopErr.Error(),
+				)
+				fail(loopErr, false)
+				return
+			}
+			m.logger.InfoContext(streamCtx, "loopdetection.repeated_response_permitted")
 		}
 		select {
 		case out <- *finalChunk:

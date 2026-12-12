@@ -59,6 +59,21 @@ func prepareScopedReadProofInvocation(t *testing.T, registry *MiddlewareToolRegi
 	return invocation
 }
 
+func TestRegistrySupportsScopedWorkspaceReadsUsesAttestedRegistrations(t *testing.T) {
+	ctx := t.Context()
+	root := canonicalScopedReadTestRoot(t)
+	base, registry := newScopedReadProofRegistry(t, root, WithRegisteredPathWhitelist([]string{root}))
+	require.True(t, RegistrySupportsScopedWorkspaceReads(ctx, registry, []string{"read", "ls"}, root))
+	require.False(t, RegistrySupportsScopedWorkspaceReads(ctx, registry, []string{"read", "grep"}, root))
+	require.False(t, RegistrySupportsScopedWorkspaceReads(ctx, registry, []string{"ls", "find"}, root))
+	require.False(t, RegistrySupportsScopedWorkspaceReads(ctx, registry, nil, root))
+	require.False(t, RegistrySupportsScopedWorkspaceReads(ctx, registry, []string{"read"}, canonicalScopedReadTestRoot(t)))
+
+	require.NoError(t, base.Register(ctx, &scopedReadImpostor{}))
+	require.False(t, RegistrySupportsScopedWorkspaceReads(ctx, registry, []string{"read"}, root))
+	require.True(t, RegistrySupportsScopedWorkspaceReads(ctx, registry, []string{"ls"}, root))
+}
+
 func TestScopedWorkspaceReadProofIsOpaqueAndBoundToPreparedInvocation(t *testing.T) {
 	for _, name := range []string{"read", "ls"} {
 		t.Run(name, func(t *testing.T) {

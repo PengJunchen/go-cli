@@ -21,7 +21,10 @@ import (
 	"unicode/utf8"
 )
 
-const grepMaxJSONFrameBytes = 8 << 20
+const (
+	grepMaxJSONFrameBytes = 8 << 20
+	grepScanLineBytes     = 1 << 20
+)
 
 var (
 	errGrepCaptureLimit   = errors.New("tools: grep capture limit exceeded")
@@ -31,11 +34,12 @@ var (
 // grepMatchCapture retains only complete output records within the tool's
 // effective count and serialized-byte budgets.
 type grepMatchCapture struct {
-	maxMatches int
-	maxBytes   int
-	matches    []match
-	bytesUsed  int
-	truncated  bool
+	maxMatches       int
+	maxBytes         int
+	matches          []match
+	bytesUsed        int
+	truncated        bool
+	skippedLongFiles bool
 }
 
 func newGrepMatchCapture(maxMatches, maxBytes int) *grepMatchCapture {
@@ -303,6 +307,10 @@ type grepFileAccessError struct{ err error }
 func (e *grepFileAccessError) Error() string { return fmt.Sprintf("grep: file access: %v", e.err) }
 func (e *grepFileAccessError) Unwrap() error { return e.err }
 
+type grepLineLimitError struct{ error }
+
+func (e *grepLineLimitError) Unwrap() error { return e.error }
+
 // grepPureGo scans a root file directly and traverses directory roots with a
 // one-entry-at-a-time DFS, retaining no pending sibling list.
 func grepPureGo(ctx context.Context, re *regexp.Regexp, searchPath, glob string, whitelist PathWhitelist, capture *grepMatchCapture) (bool, error) {
@@ -404,13 +412,17 @@ func grepPureGoWithOpen(ctx context.Context, re *regexp.Regexp, searchPath, glob
 				}
 				scanErr := scanGrepFile(ctx, entryPath, re, capture, whitelist)
 				if scanErr != nil {
+					// Recover only from the input limit itself. A joined file
+					// close error must still fail the search.
+					_, lineLimit := scanErr.(*grepLineLimitError)
 					var accessErr *grepFileAccessError
-					if errors.As(scanErr, &accessErr) {
+					if lineLimit || errors.As(scanErr, &accessErr) {
 						if ctxErr := ctx.Err(); ctxErr != nil {
 							walkErr = ctxErr
 							break
 						}
 						truncated = true
+						capture.skippedLongFiles = capture.skippedLongFiles || lineLimit
 						continue
 					}
 					walkErr = scanErr
@@ -494,7 +506,7 @@ func scanGrepFile(ctx context.Context, filePath string, re *regexp.Regexp, captu
 		return &grepFileAccessError{err: err}
 	}
 	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), grepScanLineBytes)
 	lineNumber := 0
 	var scanErr error
 	for {
@@ -507,7 +519,7 @@ func scanGrepFile(ctx context.Context, filePath string, re *regexp.Regexp, captu
 				scanErr = err
 			} else if err := scanner.Err(); err != nil {
 				if errors.Is(err, bufio.ErrTooLong) {
-					scanErr = fmt.Errorf("grep: scan %q: %w", filePath, errors.Join(errGrepCaptureLimit, err))
+					scanErr = &grepLineLimitError{fmt.Errorf("grep: scan %q: %w", filePath, errors.Join(errGrepCaptureLimit, err))}
 				} else {
 					scanErr = fmt.Errorf("grep: scan %q: %w", filePath, err)
 				}

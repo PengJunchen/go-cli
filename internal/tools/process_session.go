@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
+	"time"
 )
 
 const (
@@ -19,6 +21,7 @@ const (
 	ProcessSessionOperationStatus = "status"
 	// ProcessSessionOperationStop stops a process.
 	ProcessSessionOperationStop = "stop"
+	maxProcessSessionWaitMS     = 20_000
 )
 
 // ProcessSessionLeasePhase is the persisted lifecycle of a host-owned process.
@@ -407,32 +410,45 @@ func (*ProcessSessionTool) Name() string { return ProcessSessionToolName }
 
 // Description returns a brief description of the tool.
 func (*ProcessSessionTool) Description() string {
-	return "process_session: manage one host-owned background process. Use operation start with command, then read/status/stop with the returned session_id. Output reads are bounded and use byte offsets. Sessions end when stopped, naturally completed, or their host closes."
+	return "Manage a host-owned background process. Start with command and use session_id to read bounded output by byte offset, check status, or stop. Sessions end on exit, stop, or host shutdown."
 }
 
 // PromptGuidelines gives the model concise process-session guidance.
-func (*ProcessSessionTool) PromptGuidelines() []string {
-	return []string{
-		"Use process_session start for a server or worker that must remain available after its tool call returns.",
-		"Save the returned session_id, then use read or status to inspect it and stop when finished.",
-		"Ordinary bash remains synchronous; do not leave background jobs running from bash.",
+func (t *ProcessSessionTool) PromptGuidelines() []string {
+	local := t.localManager()
+	if local != nil && !ownedCommandPlatformSupported() {
+		return nil
 	}
+	guidance := []string{
+		"Use process_session start for cold builds or checks that may outlast Bash. Run the command in the session foreground.",
+	}
+	if local != nil {
+		guidance = append(guidance, fmt.Sprintf("Read by session_id with offset=last next_offset. While quiet and running, wait within the deadline with wait_ms up to %d. Drain output on exit and check exit_code. Use status to diagnose a missing code. Report unconfirmed completion as incomplete. Stop only active work.", maxProcessSessionWaitMS))
+	}
+	return guidance
 }
 
 // Parameters returns the JSON Schema for process-session operations.
-func (*ProcessSessionTool) Parameters() any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"operation": map[string]any{
-				"type": "string",
-				"enum": []any{ProcessSessionOperationStart, ProcessSessionOperationRead, ProcessSessionOperationStatus, ProcessSessionOperationStop},
-			},
-			"command":    map[string]any{"type": "string", "description": "Command to start in the configured workspace."},
-			"session_id": map[string]any{"type": "string", "description": "Opaque session ID returned by start."},
-			"offset":     map[string]any{"type": "integer", "minimum": 0, "description": "Byte offset for read; defaults to the oldest retained output."},
-			"max_bytes":  map[string]any{"type": "integer", "minimum": 1, "maximum": maxProcessSessionReadBytes, "description": "Maximum output bytes returned by read."},
+func (t *ProcessSessionTool) Parameters() any {
+	properties := map[string]any{
+		"operation": map[string]any{
+			"type": "string",
+			"enum": []any{ProcessSessionOperationStart, ProcessSessionOperationRead, ProcessSessionOperationStatus, ProcessSessionOperationStop},
 		},
+		"command":    map[string]any{"type": "string", "description": "Command to start in the configured workspace."},
+		"session_id": map[string]any{"type": "string", "description": "Opaque session ID returned by start."},
+		"offset":     map[string]any{"type": "integer", "minimum": 0, "description": "Byte offset for read; defaults to the oldest retained output."},
+		"max_bytes":  map[string]any{"type": "integer", "minimum": 1, "maximum": maxProcessSessionReadBytes, "description": "Maximum output bytes returned by read."},
+	}
+	if t.localManager() != nil {
+		properties["wait_ms"] = map[string]any{
+			"type": "integer", "minimum": 0, "maximum": maxProcessSessionWaitMS,
+			"description": "Read only. Wait at the output tail for bytes or exit (milliseconds). Zero returns immediately.",
+		}
+	}
+	return map[string]any{
+		"type":                 "object",
+		"properties":           properties,
 		"required":             []any{"operation"},
 		"additionalProperties": false,
 	}
@@ -488,43 +504,41 @@ func (t *ProcessSessionTool) Execute(ctx context.Context, call ToolCall) (*ToolR
 		if err != nil {
 			return nil, err
 		}
-		output, err := t.manager.Read(ctx, sessionID, offset, maxBytes)
+		output, err := t.readOutput(ctx, call.Args, sessionID, offset, maxBytes)
 		if err != nil {
 			return nil, fmt.Errorf("process_session: read: %w", err)
 		}
-		content, encodeErr := json.Marshal(map[string]any{
+		metadata := map[string]any{
 			"session_id":          output.SessionID,
 			"status":              output.Status,
-			"output":              output.Output,
 			"offset":              output.Offset,
 			"next_offset":         output.NextOffset,
 			"output_start_offset": output.OutputStartOffset,
 			"total_bytes":         output.TotalBytes,
 			"truncated":           output.Truncated,
-		})
+		}
+		if output.ExitCode != nil {
+			metadata["exit_code"] = *output.ExitCode
+		}
+		contentFields := maps.Clone(metadata)
+		contentFields["output"] = output.Output
+		content, encodeErr := json.Marshal(contentFields)
 		if encodeErr != nil {
 			return nil, fmt.Errorf("process_session: encode read result: %w", encodeErr)
 		}
-		return &ToolResult{
+		result := &ToolResult{
 			ToolCallID: call.ID,
 			Output:     string(content),
-			ProcessSessionLease: func() *ProcessSessionLeaseSnapshot {
-				if manager, ok := t.manager.(*LocalProcessSessionManager); ok {
-					lease := manager.leaseSnapshot(output.SessionID, ProcessSessionLeaseActive)
-					return &lease
-				}
-				return nil
-			}(),
-			Metadata: map[string]any{
-				"session_id":          output.SessionID,
-				"status":              output.Status,
-				"offset":              output.Offset,
-				"next_offset":         output.NextOffset,
-				"output_start_offset": output.OutputStartOffset,
-				"total_bytes":         output.TotalBytes,
-				"truncated":           output.Truncated,
-			},
-		}, nil
+			Metadata:   metadata,
+		}
+		if manager := t.localManager(); manager != nil {
+			lease := manager.leaseSnapshot(output.SessionID, ProcessSessionLeaseActive)
+			result.ProcessSessionLease = &lease
+			if output.quietWait {
+				result.processSessionQuietWait = t.bindQuietWait(ctx, call.ID, lease)
+			}
+		}
+		return result, nil
 	case ProcessSessionOperationStatus, ProcessSessionOperationStop:
 		sessionID, err := processSessionID(call.Args)
 		if err != nil {
@@ -560,6 +574,32 @@ func (t *ProcessSessionTool) Execute(ctx context.Context, call ToolCall) (*ToolR
 	}
 }
 
+func (t *ProcessSessionTool) localManager() *LocalProcessSessionManager {
+	if t == nil {
+		return nil
+	}
+	manager, _ := t.manager.(*LocalProcessSessionManager)
+	return manager
+}
+
+func (t *ProcessSessionTool) readOutput(ctx context.Context, args map[string]any, sessionID string, offset int64, maxBytes int) (ProcessSessionOutput, error) {
+	if _, supplied := args["wait_ms"]; !supplied {
+		return t.manager.Read(ctx, sessionID, offset, maxBytes)
+	}
+	manager := t.localManager()
+	if manager == nil {
+		return ProcessSessionOutput{}, fmt.Errorf("%w: wait_ms requires a local process session", ErrProcessSessionOperation)
+	}
+	waitMS, err := optionalNonNegativeInteger(args, "wait_ms", 0)
+	if err != nil {
+		return ProcessSessionOutput{}, err
+	}
+	if waitMS > maxProcessSessionWaitMS {
+		return ProcessSessionOutput{}, fmt.Errorf("%w: wait_ms must be at most %d", ErrProcessSessionOperation, maxProcessSessionWaitMS)
+	}
+	return manager.read(ctx, sessionID, offset, maxBytes, time.Duration(waitMS)*time.Millisecond)
+}
+
 func validateProcessSessionArguments(args map[string]any, operation string) error {
 	allowed := map[string]struct{}{"operation": {}}
 	switch operation {
@@ -569,6 +609,7 @@ func validateProcessSessionArguments(args map[string]any, operation string) erro
 		allowed["session_id"] = struct{}{}
 		allowed["offset"] = struct{}{}
 		allowed["max_bytes"] = struct{}{}
+		allowed["wait_ms"] = struct{}{}
 	case ProcessSessionOperationStatus, ProcessSessionOperationStop:
 		allowed["session_id"] = struct{}{}
 	}

@@ -93,36 +93,24 @@ func (t *SubagentTool) Name() string { return "dispatch_subagent" }
 // Description returns guidance for the model on when and how to delegate work
 // to a sub-agent.
 func (t *SubagentTool) Description() string {
-	return "dispatch_subagent: delegates a task to a focused sub-agent and returns its final answer.\n" +
-		"\n" +
-		"Use this tool to delegate a task to a focused sub-agent when the work is self-contained (e.g. research, implementation, review, or testing).\n" +
+	return "Run a self-contained task or batch and return the child results.\n" +
 		"For independent investigations, include the objective, observed reproduction or failure evidence, expected versus actual behavior, locations already checked, constraints and prohibitions, and questions to answer. Mark missing details unknown; do not invent facts.\n" +
-		"\n" +
-		"Args:\n" +
-		"- prompt (string, required for a single task): a clear, specific task description. Write it so the sub-agent can execute without extra context.\n" +
-		"- id (string, optional): a unique task identifier; generated when omitted.\n" +
-		"- system_prompt (string, optional): an explicit system prompt for the sub-agent. Takes precedence over role.\n" +
-		"- role (string, optional): one of researcher, implementer, reviewer, tester. Selects a built-in role template when system_prompt is empty.\n" +
-		"- tools ([]string, optional): tool names available to the sub-agent.\n" +
-		"- model (string, optional): model name to override the sub-agent's LLM. When omitted, the sub-agent inherits the parent model.\n" +
-		"- max_turns (int, optional): bound on the sub-agent turn loop.\n" +
-		"- context_mode (string, optional): independent (default) or inherit parent conversation as reference data.\n" +
-		"- execution_mode (string, optional): parallel or sequential for a tasks array.\n" +
-		"Choose sequential for shared-workspace writes or dependent stages. Later sub-agents can read shared files but do not automatically receive earlier answers.\n" +
-		"\n" +
-		"The sub-agent will return its result as content. When present, Child physical session ID (physical_session_id) is the child's physical session ID and can be restored with --resume-session <physical_session_id>."
+		"Choose sequential for shared-workspace writes or dependent stages. Use shared files for handoff within the batch.\n" +
+		"In durable parallel batches, only children proven to use scoped workspace reads can overlap (for example, using only scoped built-in read and ls), and other children take exclusive turns.\n" +
+		"Results may include a child physical_session_id for --resume-session."
 }
 
 // Parameters returns the OpenAI-compatible JSON Schema describing the tool's
 // input parameters.
 func (t *SubagentTool) Parameters() any {
+	const toolScope = "Authorized tool names. If omitted or empty, use the role whitelist when a role is set, otherwise all authorized tools."
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"context_mode": subagentContextModeSchema(),
 			"prompt": map[string]any{
 				"type":        "string",
-				"description": "A clear, specific task description. Write it so the sub-agent can execute without extra context.",
+				"description": "Self-contained brief required for a single dispatch.",
 			},
 			"role": map[string]any{
 				"type":        "string",
@@ -132,7 +120,7 @@ func (t *SubagentTool) Parameters() any {
 			"tools": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "Tool names available to the sub-agent. When omitted, the role-based whitelist is used.",
+				"description": toolScope,
 			},
 			"model": map[string]any{
 				"type":        "string",
@@ -144,16 +132,16 @@ func (t *SubagentTool) Parameters() any {
 			},
 			"parallel": map[string]any{
 				"type":        "boolean",
-				"description": "When true, dispatch the tasks array concurrently instead of a single prompt.",
+				"description": "Legacy switch for parallel mode. Omit with sequential mode.",
 			},
 			"execution_mode": map[string]any{
 				"type":        "string",
 				"enum":        []string{"parallel", "sequential"},
-				"description": "Select sequential for dependent tasks or shared-workspace writes; later tasks do not automatically receive earlier answers.",
+				"description": "Batch mode. Defaults to parallel. Sequential stages receive their supplied briefs and can use shared files for handoff.",
 			},
 			"tasks": map[string]any{
 				"type":        "array",
-				"description": "Array of tasks for parallel or sequential mode. Each task has prompt, role, tools, model, and max_turns fields.",
+				"description": "Tasks to dispatch in the selected batch mode.",
 				"items": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -170,7 +158,7 @@ func (t *SubagentTool) Parameters() any {
 						"tools": map[string]any{
 							"type":        "array",
 							"items":       map[string]any{"type": "string"},
-							"description": "Tools for this sub-task.",
+							"description": toolScope,
 						},
 						"model": map[string]any{
 							"type":        "string",
@@ -200,11 +188,7 @@ func (t *SubagentTool) Parameters() any {
 // PromptGuidelines returns usage hints injected into the system prompt.
 func (t *SubagentTool) PromptGuidelines() []string {
 	return []string{
-		"Use dispatch_subagent to delegate self-contained tasks to a focused sub-agent (roles: researcher, implementer, reviewer, tester)",
-		"Set parallel=true with a tasks array to run independent sub-tasks concurrently and aggregate their results",
-		"Set execution_mode=sequential for sub-agent tasks with shared-workspace writes or stage dependencies; later tasks use shared files rather than automatically receiving earlier answers",
-		"Use the returned Child physical session ID (physical_session_id) with --resume-session <physical_session_id> to restore that sub-agent's physical session",
-		"Avoid dispatching trivial tasks that a single direct tool call can handle",
+		"Resume a child with --resume-session <physical_session_id> when dispatch_subagent returns its physical session ID.",
 	}
 }
 

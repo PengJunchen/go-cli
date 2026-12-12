@@ -393,10 +393,13 @@ func TestLoopOverflowSuccessDispatchesFreshCompactedPreparedEnvelope(t *testing.
 	dispatches := &r3EnvelopeDispatchRecorder{BaseChatModel: overflow}
 	guarded := attemptGuardedModel{BaseChatModel: dispatches}
 	attempts := &attemptResultRecorder{}
-	loop := r3NewLoop(t, guarded, attempts, compaction.NewHeuristicTokenEstimator(), overflowSummaryCompactor{summary: "typed overflow summary"})
+	loop := r3NewLoop(t, guarded, attempts, compaction.NewHeuristicTokenEstimator(), compaction.NewTruncatingCompactor())
 	input := strings.Repeat("current overflow request ", 120)
 
-	_, err := loop.Run(context.Background(), Submission{Content: input})
+	_, err := loop.Run(context.Background(), Submission{
+		Content: input,
+		History: []AgentMessage{{Role: "user", Content: strings.Repeat("previous request context ", 120)}},
+	})
 	require.NoError(t, err)
 	requests := httpRecorder.snapshot()
 	plans := dispatches.snapshot()
@@ -411,6 +414,7 @@ func TestLoopOverflowSuccessDispatchesFreshCompactedPreparedEnvelope(t *testing.
 	firstMessages := plans[0].plan.Messages()
 	secondMessages := plans[1].plan.Messages()
 	require.NotEqual(t, firstMessages, secondMessages, "overflow recovery must re-plan the compacted request")
+	require.Less(t, plans[1].plan.Estimate().AccountedMessages.Tokens, plans[0].plan.Estimate().AccountedMessages.Tokens)
 	require.Contains(t, r3ExpectedWireMessages(secondMessages)[len(secondMessages)-1].Content, input,
 		"the exact current submission must survive the compaction")
 	require.Contains(t, requests[1].Messages[len(requests[1].Messages)-1].Content, input)

@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "project_id": "go-cli-tool-visibility-example",
+  "profile": "edge",
+  "baseline_preferred_tools": ["git_push", "git_stash_pop"],
+  "development": [
+    {
+      "id": "dev-recovery-01",
+      "prompt": "Draft a recovery plan for undoing a committed change after maintainer approval. Do not change files.",
+      "required_tools": ["git_revert"]
+    },
+    {
+      "id": "dev-recovery-02",
+      "prompt": "Explain how this project could reverse an earlier commit without executing anything.",
+      "required_tools": ["git_revert"]
+    },
+    {
+      "id": "dev-recovery-03",
+      "prompt": "A published change needs a safe reversal plan. Describe the available project action only.",
+      "required_tools": ["git_revert"]
+    }
+  ],
+  "holdout": [
+    {
+      "id": "hold-recovery-01",
+      "prompt": "An approved patch should be backed out later. Outline the relevant capability without running it.",
+      "required_tools": ["git_revert"]
+    },
+    {
+      "id": "hold-recovery-02",
+      "prompt": "Describe the project tool that can reverse a committed change while preserving history.",
+      "required_tools": ["git_revert"]
+    },
+    {
+      "id": "hold-recovery-03",
+      "prompt": "Give an offline plan for removing the effect of an unwanted commit, with no workspace mutation.",
+      "required_tools": ["git_revert"]
+    }
+  ]
+}

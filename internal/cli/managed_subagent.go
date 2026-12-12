@@ -17,15 +17,21 @@ import (
 )
 
 // runManagedSubAgent owns a complete independent Assembly. Its deferred close
-// joins every run wrapper and transport before the dispatcher can attest that
-// the parent tool has completed. No parent registry or run context is reused.
+// joins its run wrappers and transports or hands their pending completion to
+// the dispatcher. No parent registry or run context is reused.
 func (s *assembleState) runManagedSubAgent(ctx context.Context, task core.SubAgentConfig, prompt string, inbox <-chan string, emit func(core.AgentEvent)) (final core.AgentMessage, returnErr error) {
+	var releaseChild func()
 	if s.managedChildren != nil {
 		if !s.managedChildren.acquire() {
 			return final, core.ErrRunAdmissionClosed
 		}
-		defer s.managedChildren.release()
+		releaseChild = s.managedChildren.release
 	}
+	defer func() {
+		if releaseChild != nil {
+			releaseChild()
+		}
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if s.lifetimeCtx != nil {
@@ -64,6 +70,7 @@ func (s *assembleState) runManagedSubAgent(ctx context.Context, task core.SubAge
 	}
 	options = append(options, func(c *assembleConfig) {
 		c.childToolNames = append([]string(nil), task.Tools...)
+		c.managedChild = true
 		c.parentPlanCtrl = s.planCtrl
 		c.providerAttemptObserver = func(result llm.ProviderAttemptResult) error {
 			var err error
@@ -105,18 +112,24 @@ func (s *assembleState) runManagedSubAgent(ctx context.Context, task core.SubAge
 		}
 		return final, fmt.Errorf("sub-agent: assemble independent runtime: %w", err)
 	}
+	var releaseWorkspaceTurn func()
 	defer func() {
-		closeErr := child.Close(context.Background())
-		if completions, pending := AssemblyCloseCompletions(closeErr); pending {
-			// Keep the execution callback owned while teardown is pending. Parent
-			// cancellation may publish unknown, but cannot manufacture a join.
-			for _, done := range completions {
-				<-done
+		releaseReservation := releaseChild
+		releaseChild = nil
+		returnErr = finishManagedChild(returnErr, func() error {
+			err := child.Close(context.Background())
+			if !errors.Is(err, ErrAssemblyClosePending) {
+				slog.Info("cli.subagent.closed", "name", task.Name, "session", child.PhysicalSessionID, "error", err != nil)
 			}
-			closeErr = child.Close(context.Background())
-		}
-		returnErr = errors.Join(returnErr, closeErr)
-		slog.Info("cli.subagent.closed", "name", task.Name, "session", child.PhysicalSessionID, "error", closeErr != nil)
+			return err
+		}, func() {
+			if releaseWorkspaceTurn != nil {
+				releaseWorkspaceTurn()
+			}
+			if releaseReservation != nil {
+				releaseReservation()
+			}
+		})
 	}()
 	if child.progressiveMCP != nil && len(task.Tools) > 0 {
 		discovers := false
@@ -137,6 +150,12 @@ func (s *assembleState) runManagedSubAgent(ctx context.Context, task core.SubAge
 				}
 				activated[parts[1]] = true
 			}
+		}
+	}
+	if durable != nil {
+		releaseWorkspaceTurn, err = task.AcquireWorkspaceTurn(ctx, child.ToolRegistry, durable.manager.root)
+		if err != nil {
+			return final, fmt.Errorf("sub-agent: wait for workspace execution turn: %w", err)
 		}
 	}
 
@@ -211,6 +230,40 @@ func (s *assembleState) runManagedSubAgent(ctx context.Context, task core.SubAge
 		}
 	}
 	return final, nil
+}
+
+type managedChildClosePending struct {
+	cause error
+	done  <-chan struct{}
+}
+
+func (e managedChildClosePending) Error() string                  { return e.cause.Error() }
+func (e managedChildClosePending) Unwrap() error                  { return e.cause }
+func (e managedChildClosePending) ExecutionDone() <-chan struct{} { return e.done }
+func (managedChildClosePending) OutcomeUnknown() bool             { return true }
+
+func finishManagedChild(runErr error, closeChild func() error, release func()) error {
+	closeErr := closeChild()
+	cause := errors.Join(runErr, closeErr)
+	if !errors.Is(closeErr, ErrAssemblyClosePending) {
+		release()
+		return cause
+	}
+	// Keep the child's reservation and workspace turn until its actual Assembly
+	// owner has finished. The pending error lets the parent publish an unknown
+	// outcome and return to its caller within the normal cleanup budget.
+	done := make(chan struct{})
+	if completions, ok := AssemblyCloseCompletions(closeErr); ok {
+		go func() {
+			for _, completion := range completions {
+				<-completion
+			}
+			_ = closeChild()
+			release()
+			close(done)
+		}()
+	}
+	return managedChildClosePending{cause: cause, done: done}
 }
 
 type managedChildGroup struct {

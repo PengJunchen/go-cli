@@ -172,16 +172,20 @@ func (t *GrepTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, err
 		return nil, err
 	}
 
-	ms, truncated, lifecycle, helperStarted, err := t.search(ctx, re, searchPath, glob)
+	capture, truncated, lifecycle, helperStarted, err := t.search(ctx, re, searchPath, glob)
 	if err != nil {
 		span.SetAttributes(tracing.Attribute{Key: "success", Value: false})
 		logger.Error("grep.search_failed", "tool", "grep", "path", searchPath, "err", err)
 		return &ToolResult{Output: ""}, err
 	}
 
+	ms := capture.Matches()
 	output := buildMatchOutput(ms)
 	if truncated {
 		output += "\n[results truncated]\nNarrow path, glob, or pattern, or use read for full file contents."
+	}
+	if capture.skippedLongFiles {
+		output += fmt.Sprintf("\nSome files could not be searched completely because of the %d MiB line limit.", grepScanLineBytes>>20)
 	}
 
 	span.SetAttributes(tracing.Attribute{Key: "success", Value: true})
@@ -203,8 +207,8 @@ func (t *GrepTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, err
 }
 
 // search runs ripgrep when available, otherwise the pure-Go walker. It returns
-// matched lines, output truncation, and the last started helper lifecycle.
-func (t *GrepTool) search(ctx context.Context, re *regexp.Regexp, searchPath, glob string) ([]match, bool, managedLocalResult, bool, error) {
+// match capture, result truncation, and the last started helper lifecycle.
+func (t *GrepTool) search(ctx context.Context, re *regexp.Regexp, searchPath, glob string) (*grepMatchCapture, bool, managedLocalResult, bool, error) {
 	var lastLifecycle managedLocalResult
 	helperStarted := false
 	capture := newGrepMatchCapture(t.MaxMatches, t.MaxOutput)
@@ -215,7 +219,7 @@ func (t *GrepTool) search(ctx context.Context, re *regexp.Regexp, searchPath, gl
 			helperStarted = true
 		}
 		if err == nil {
-			return capture.Matches(), capture.Truncated(), lastLifecycle, helperStarted, nil
+			return capture, capture.Truncated(), lastLifecycle, helperStarted, nil
 		}
 		if errors.Is(err, errGrepCaptureLimit) || errors.Is(err, errGrepOutputProtocol) {
 			return nil, false, lastLifecycle, helperStarted, err
@@ -231,7 +235,7 @@ func (t *GrepTool) search(ctx context.Context, re *regexp.Regexp, searchPath, gl
 	if err != nil {
 		return nil, false, lastLifecycle, helperStarted, err
 	}
-	return capture.Matches(), truncated, lastLifecycle, helperStarted, nil
+	return capture, truncated, lastLifecycle, helperStarted, nil
 }
 
 // grepWithRipgrep runs ripgrep through its JSON event protocol.

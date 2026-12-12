@@ -59,6 +59,7 @@ const (
 
 // ProcessSessionSnapshot contains safe, bounded state for one process session.
 // It does not disclose a process ID, command, or workspace path.
+// ExitCode is available after the manager confirms cleanup.
 type ProcessSessionSnapshot struct {
 	SessionID         string
 	Status            ProcessSessionStatus
@@ -69,15 +70,18 @@ type ProcessSessionSnapshot struct {
 }
 
 // ProcessSessionOutput contains one bounded output slice and its cursor state.
+// ExitCode is available after the manager confirms cleanup.
 type ProcessSessionOutput struct {
 	SessionID         string
 	Status            ProcessSessionStatus
+	ExitCode          *int
 	Output            string
 	Offset            int64
 	NextOffset        int64
 	OutputStartOffset int64
 	TotalBytes        int64
 	Truncated         bool
+	quietWait         bool
 }
 
 // ProcessSessionScope identifies the host and workspace allowed to access a
@@ -349,6 +353,10 @@ func (m *LocalProcessSessionManager) Start(ctx context.Context, command string) 
 // Read returns at most maxBytes of retained combined output beginning at
 // offset. Bytes before the retained window are reported as truncated.
 func (m *LocalProcessSessionManager) Read(ctx context.Context, id string, offset int64, maxBytes int) (ProcessSessionOutput, error) {
+	return m.read(ctx, id, offset, maxBytes, 0)
+}
+
+func (m *LocalProcessSessionManager) read(ctx context.Context, id string, offset int64, maxBytes int, wait time.Duration) (ProcessSessionOutput, error) {
 	session, err := m.lookup(ctx, id)
 	if err != nil {
 		return ProcessSessionOutput{}, err
@@ -359,21 +367,47 @@ func (m *LocalProcessSessionManager) Read(ctx context.Context, id string, offset
 	if maxBytes < 1 || maxBytes > maxProcessSessionReadBytes {
 		return ProcessSessionOutput{}, fmt.Errorf("tools: process-session read limit must be between 1 and %d bytes", maxProcessSessionReadBytes)
 	}
-	output, start, total, wasTruncated, next, err := session.output.read(offset, maxBytes)
+	var timedOut bool
+	if wait > 0 {
+		timedOut, err = session.waitForOutput(ctx, offset, wait)
+		if err != nil {
+			return ProcessSessionOutput{}, err
+		}
+	}
+	// Read the status first so a newly observed exit includes the last bytes
+	// published by the output readers before finish made that status visible.
+	status, exitCode := session.statusAndExitCode()
+	output, start, total, next, err := session.output.read(offset, maxBytes)
 	if err != nil {
 		return ProcessSessionOutput{}, err
 	}
-	snapshot := session.snapshot()
 	return ProcessSessionOutput{
 		SessionID:         session.id,
-		Status:            snapshot.Status,
+		Status:            status,
+		ExitCode:          exitCode,
 		Output:            output,
 		Offset:            maxInt64(offset, start),
 		NextOffset:        next,
 		OutputStartOffset: start,
 		TotalBytes:        total,
-		Truncated:         wasTruncated || snapshot.Truncated,
+		Truncated:         start > 0,
+		quietWait:         timedOut && wait >= time.Second && status == ProcessSessionRunning && output == "" && offset == next && next == total,
 	}, nil
+}
+
+func (s *managedProcessSession) waitForOutput(ctx context.Context, offset int64, wait time.Duration) (bool, error) {
+	if appended := s.output.watchTail(offset); appended != nil {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-appended:
+		case <-s.done:
+		case <-ctx.Done():
+		case <-timer.C:
+			return true, ctx.Err()
+		}
+	}
+	return false, ctx.Err()
 }
 
 // Status returns the current public state of one owned session.
@@ -1058,7 +1092,7 @@ func (m *LocalProcessSessionManager) collectSession(session *managedProcessSessi
 		return err == nil, err
 	})
 	var exitCode *int
-	if cmd.ProcessState != nil {
+	if lifecycle.leaderJoined && cmd.ProcessState != nil {
 		code := cmd.ProcessState.ExitCode()
 		exitCode = &code
 	}
@@ -1146,7 +1180,6 @@ func (s *managedProcessSession) requestStop() {
 
 func (s *managedProcessSession) finish(lifecycle managedLocalResult, exitCode *int) {
 	s.mu.Lock()
-	s.exitCode = exitCode
 	s.cleanupErr = errors.Join(lifecycle.cleanupErr, lifecycle.readerErr)
 	if !lifecycle.containmentProven || lifecycle.cleanupErr != nil || lifecycle.readerErr != nil || lifecycle.forcedPipeClose {
 		s.cleanupErr = errors.Join(s.cleanupErr, errProcessContainmentUnconfirmed)
@@ -1154,6 +1187,9 @@ func (s *managedProcessSession) finish(lifecycle managedLocalResult, exitCode *i
 	s.groupAbsent = lifecycle.containmentProven
 	s.leaderWaited = lifecycle.containmentProven
 	s.readersJoined = lifecycle.readersJoined
+	if s.cleanupErr == nil && s.groupAbsent && s.leaderWaited && s.readersJoined {
+		s.exitCode = exitCode
+	}
 	if s.stopRequested || lifecycle.interrupted {
 		s.status = ProcessSessionStopped
 	} else {
@@ -1185,24 +1221,26 @@ func (s *managedProcessSession) active() (bool, error) {
 }
 
 func (s *managedProcessSession) snapshot() ProcessSessionSnapshot {
-	s.mu.Lock()
-	status := s.status
-	exitCode := s.exitCode
-	s.mu.Unlock()
+	status, exitCode := s.statusAndExitCode()
 	outputStart, total, truncated := s.output.snapshot()
-	var code *int
-	if exitCode != nil {
-		copy := *exitCode
-		code = &copy
-	}
 	return ProcessSessionSnapshot{
 		SessionID:         s.id,
 		Status:            status,
-		ExitCode:          code,
+		ExitCode:          exitCode,
 		OutputStartOffset: outputStart,
 		TotalBytes:        total,
 		Truncated:         truncated,
 	}
+}
+
+func (s *managedProcessSession) statusAndExitCode() (ProcessSessionStatus, *int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.exitCode == nil {
+		return s.status, nil
+	}
+	exitCode := *s.exitCode
+	return s.status, &exitCode
 }
 
 func (s *managedProcessSession) completionErr() error {

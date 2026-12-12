@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+
+	"golang.org/x/sync/semaphore"
 
 	"github.com/pengjunchen/go-cli/internal/llm"
 	"github.com/pengjunchen/go-cli/internal/tools"
@@ -20,6 +23,36 @@ type managedSubAgentFactory struct{ execute ManagedSubAgentExecutor }
 type managedSubAgentRunner struct {
 	config  SubAgentConfig
 	execute ManagedSubAgentExecutor
+}
+
+type subagentWorkspaceGroup struct {
+	slots *semaphore.Weighted
+	size  int64
+}
+
+func newSubagentWorkspaceGroup(size int) *subagentWorkspaceGroup {
+	return &subagentWorkspaceGroup{slots: semaphore.NewWeighted(int64(size)), size: int64(size)}
+}
+
+// AcquireWorkspaceTurn coordinates one managed child's execution with siblings
+// from the same durable parallel dispatch. Hold the returned release until the
+// child runtime has closed. Each tool still needs its normal durable admission.
+func (c SubAgentConfig) AcquireWorkspaceTurn(ctx context.Context, registry tools.ToolRegistry, canonicalRoot string) (func(), error) {
+	group := c.workspaceGroup
+	if group == nil {
+		return nil, nil
+	}
+	weight := group.size
+	mode, reason := "exclusive", "tool_set_not_proven_workspace_read_only"
+	if tools.RegistrySupportsScopedWorkspaceReads(ctx, registry, c.Tools, canonicalRoot) {
+		weight = 1
+		mode, reason = "shared", "tool_set_supports_scoped_workspace_read_proofs"
+	}
+	slog.InfoContext(ctx, "core.subagent.workspace_admission", "task_id", c.Name, "mode", mode, "reason", reason)
+	if err := group.slots.Acquire(ctx, weight); err != nil {
+		return nil, err
+	}
+	return func() { group.slots.Release(weight) }, nil
 }
 
 var _ SubAgentFactory = (*managedSubAgentFactory)(nil)

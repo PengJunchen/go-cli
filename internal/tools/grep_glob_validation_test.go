@@ -107,14 +107,14 @@ func TestGrepHelperFallbackValidatesOnlyTheGoPath(t *testing.T) {
 	t.Setenv("PATH", helperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GREP_GLOB_MARKER", marker)
 	tool := NewGrepTool(WithGrepWorkdir(root))
-	results, truncated, lifecycle, started, err := tool.search(context.Background(), mustCompile(t, "needle"), root, "[")
+	capture, truncated, lifecycle, started, err := tool.search(context.Background(), mustCompile(t, "needle"), root, "[")
 	require.True(t, started)
 	require.True(t, lifecycle.containmentProven)
 	require.True(t, lifecycle.readersJoined)
 	require.FileExists(t, marker)
 	require.ErrorIs(t, err, path.ErrBadPattern)
 	require.False(t, truncated)
-	require.Empty(t, results)
+	require.Nil(t, capture)
 }
 
 func TestGrepHelperKeepsItsOwnGlobGrammar(t *testing.T) {

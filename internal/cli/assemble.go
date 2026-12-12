@@ -317,6 +317,7 @@ type AssembleOption func(*assembleConfig)
 
 type assembleConfig struct {
 	childToolNames          []string
+	managedChild            bool
 	parentPlanCtrl          core.PlanModeController
 	parentRegistryCurrent   func() bool
 	providerAttemptObserver func(llm.ProviderAttemptResult) error
@@ -2057,6 +2058,9 @@ func (s *assembleState) assembleLoopAgent() {
 	if s.rc != nil && s.rc.Tools.Parallel != nil && !*s.rc.Tools.Parallel {
 		loopOpts = append(loopOpts, core.WithExecutionMode(core.ExecutionModeSequential))
 	}
+	if s.rc != nil {
+		loopOpts = append(loopOpts, core.WithPreferredTools(s.rc.Runtime.PreferredTools))
+	}
 
 	s.assembleMemorySupport()
 
@@ -2092,7 +2096,7 @@ func (s *assembleState) assembleLoopAgent() {
 			appendPrompt += "\n" + prompt.Text
 		}
 	}
-	s.runtimePromptOptions = core.SystemPromptOptions{Cwd: cwd, ContextFiles: contextFiles, Skills: s.skillInfos, CustomPrompt: customPrompt, AppendPrompt: appendPrompt, Memories: s.memoryRuntime.memories()}
+	s.runtimePromptOptions = core.SystemPromptOptions{Cwd: cwd, ContextFiles: contextFiles, Skills: s.skillInfos, CustomPrompt: customPrompt, AppendPrompt: appendPrompt, Memories: s.memoryRuntime.memories(), ManagedChild: s.ac.managedChild}
 	loopOpts = append(loopOpts, core.WithSystemPromptBuilder(s.promptBuilder), core.WithSystemPromptOptions(s.runtimePromptOptions))
 
 	s.loop = core.NewLoopAgent(loopOpts...)

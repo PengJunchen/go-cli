@@ -6,9 +6,37 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/pengjunchen/go-cli/internal/llm"
 	"github.com/pengjunchen/go-cli/internal/mock"
 	"github.com/pengjunchen/go-cli/internal/tools"
 )
+
+func BenchmarkPreparedToolSchemaMaterialization(b *testing.B) {
+	definitions := make([]llm.ToolDefinition, 30)
+	fixture := []tools.Parameterized{tools.NewReadTool(), tools.NewGrepTool(), tools.NewFindTool(), tools.NewLSTool(), tools.NewEditFileTool()}
+	for index := range definitions {
+		definitions[index] = llm.ToolDefinition{
+			Name:       fmt.Sprintf("tool_%d", index),
+			Parameters: fixture[index%len(fixture)].Parameters(),
+		}
+	}
+	for _, test := range []struct {
+		name    string
+		options []llm.Option
+	}{
+		{name: "direct", options: []llm.Option{llm.WithTools(definitions)}},
+		{name: "loop", options: buildToolOpts(definitions, nil)},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := newPreparedRequestBase(test.options); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 // BenchmarkEventStreamPushPop measures Send + drain throughput across
 // different buffer capacities. Each iteration creates a stream, fills it

@@ -37,6 +37,7 @@ func (s SubAgentState) String() string { return string(s) }
 
 // SubAgentConfig carries the construction-time settings for a SubAgent.
 type SubAgentConfig struct {
+	workspaceGroup *subagentWorkspaceGroup
 	// ContextMode selects independent (default) or inherited conversation data.
 	ContextMode string
 	// ParentSessionID and ParentRunID are audit lineage, never run authority.

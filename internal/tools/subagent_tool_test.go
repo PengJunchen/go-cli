@@ -65,6 +65,35 @@ func TestSubagentToolPromptGuidelines(t *testing.T) {
 	}
 }
 
+func TestSubagentToolDescribesDurableBatchLimits(t *testing.T) {
+	tool := NewSubagentTool(nil)
+	description := tool.Description()
+	assert.NotContains(t, description, "Args:", "the schema already describes the arguments")
+	assert.Contains(t, description, "only children proven to use scoped workspace reads can overlap")
+	assert.Contains(t, description, "other children take exclusive turns")
+	assert.Contains(t, description, "Choose sequential for shared-workspace writes or dependent stages")
+	assert.Contains(t, description, "Use shared files for handoff within the batch")
+
+	params := tool.Parameters().(map[string]any)
+	properties := params["properties"].(map[string]any)
+	parallel := properties["parallel"].(map[string]any)
+	assert.NotContains(t, parallel["description"], "concurrently")
+	assert.NotContains(t, strings.Join(tool.PromptGuidelines(), "\n"), "concurrently")
+}
+
+func TestSubagentToolDescribesToolScopeForSingleAndBatchTasks(t *testing.T) {
+	params := NewSubagentTool(nil).Parameters().(map[string]any)
+	properties := params["properties"].(map[string]any)
+	tasks := properties["tasks"].(map[string]any)
+	batchProperties := tasks["items"].(map[string]any)["properties"].(map[string]any)
+	for _, properties := range []map[string]any{properties, batchProperties} {
+		description := properties["tools"].(map[string]any)["description"]
+		assert.Contains(t, description, "Authorized tool names")
+		assert.Contains(t, description, "If omitted or empty, use the role whitelist when a role is set")
+		assert.Contains(t, description, "otherwise all authorized tools")
+	}
+}
+
 // fakeDispatcher is a tools.SubagentDispatcher stub for testing.
 type fakeToolDispatcher struct {
 	parallelDispatched bool

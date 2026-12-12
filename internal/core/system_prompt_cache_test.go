@@ -12,9 +12,8 @@ import (
 )
 
 // cacheTestTool is a ToolDefinition that also implements PromptGuideliner.
-// The guidelineCallCount tracks how many times PromptGuidelines is invoked,
-// which lets tests prove that buildInner (and therefore the guideline
-// collection) is skipped on a cache hit.
+// The guidelineCallCount tracks how many times the cache checks the tool's
+// current guidelines.
 type cacheTestTool struct {
 	name        string
 	description string
@@ -47,8 +46,7 @@ var _ tools.ToolDefinition = (*cacheTestTool)(nil)
 var _ tools.PromptGuideliner = (*cacheTestTool)(nil)
 
 // TestSystemPromptCachedOnSameConfig verifies that calling Build twice with
-// identical options returns the same prompt and that buildInner (measured via
-// PromptGuidelines calls) is only executed once.
+// identical options returns the same prompt after checking current guidelines.
 func TestSystemPromptCachedOnSameConfig(t *testing.T) {
 	tool := &cacheTestTool{
 		name:       "bash",
@@ -67,7 +65,7 @@ func TestSystemPromptCachedOnSameConfig(t *testing.T) {
 
 	second := builder.Build(context.Background(), opts)
 	assert.Equal(t, first, second, "cached prompt must be identical")
-	assert.Equal(t, 1, tool.guidelineCallCount(), "buildInner must NOT run on cache hit")
+	assert.Equal(t, 2, tool.guidelineCallCount(), "guidelines are checked before reusing a cached prompt")
 }
 
 // TestSystemPromptRebuiltOnToolChange verifies that changing the tool set
@@ -164,6 +162,17 @@ func TestSystemPromptRebuiltOnConfigChange(t *testing.T) {
 	})
 	assert.NotEqual(t, sixth, seventh, "adding memories should rebuild")
 	assert.Contains(t, seventh, "remember this")
+}
+
+func TestSystemPromptCacheSeparatesSkillsAndMemories(t *testing.T) {
+	builder := NewDefaultSystemPromptBuilder()
+	skill := SkillInfo{Name: "review", Description: "check the diff", Category: "workflow"}
+	withSkill := builder.Build(t.Context(), SystemPromptOptions{Skills: []SkillInfo{skill}})
+	memory := MemoryEntry{ID: skill.Name, Content: skill.Description, Category: skill.Category}
+	withMemory := builder.Build(t.Context(), SystemPromptOptions{Memories: []MemoryEntry{memory}})
+	require.Contains(t, withSkill, "<skills>")
+	require.Contains(t, withMemory, "<memory>")
+	require.NotContains(t, withMemory, "<skills>")
 }
 
 // TestSystemPromptCacheConcurrentSafety verifies that concurrent Build calls

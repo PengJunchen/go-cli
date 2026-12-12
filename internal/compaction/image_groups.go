@@ -40,6 +40,10 @@ func ValidateImageGroupCut(items []TurnItem, cut int) error {
 	if err != nil {
 		return err
 	}
+	return validateImageGroupCut(normalized, groups, cut)
+}
+
+func validateImageGroupCut(normalized []TurnItem, groups []itemGroup, cut int) error {
 	for _, group := range groups {
 		for _, item := range normalized[group.start:group.end] {
 			if itemHasImage(item) && cut > group.start {

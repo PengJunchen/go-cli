@@ -131,9 +131,17 @@ func prepareAdmittedRequestPlan(
 	if envelopeEstimateFits(plan.Estimate()) {
 		return plan, messages, currentSubmissionIndex, nil
 	}
+	messageBudget, err := requestBase.compactionMessageBudget(plan.Estimate().MessageBudget, estimator)
+	if err != nil {
+		return nil, messages, currentSubmissionIndex, err
+	}
+	compactionCtx := ctx
+	if consumer != nil && requestBase.recoveryControl == nil {
+		compactionCtx = compaction.WithDurablePressureHeadroom(ctx, compactor)
+	}
 	compactedMessages, compactedSubmissionIndex, commit, err := compactPreparedMessagesForAdmission(
-		ctx, messages, consumer, midTurnCompactor, compactor, estimator,
-		plan.Estimate().MessageBudget, plan.Estimate().Multimodal.Tokens,
+		compactionCtx, messages, consumer, midTurnCompactor, compactor, estimator,
+		messageBudget, plan.Estimate().Multimodal.Tokens,
 		currentSubmissionIndex,
 	)
 	if err != nil {
@@ -150,11 +158,34 @@ func prepareAdmittedRequestPlan(
 		return nil, messages, currentSubmissionIndex, &RequestEnvelopeError{Reason: "request still exceeds the message budget after compaction"}
 	}
 	if commit != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, messages, currentSubmissionIndex, err
+		}
 		if err := commit(); err != nil {
 			return nil, messages, currentSubmissionIndex, err
 		}
 	}
 	return plan, compactedMessages, compactedSubmissionIndex, nil
+}
+
+// compactionMessageBudget reserves provider-only control outside canonical history.
+func (base preparedRequestBase) compactionMessageBudget(messageBudget int, estimator compaction.TokenEstimator) (int, error) {
+	if messageBudget <= 0 || estimator == nil {
+		return 0, &RequestEnvelopeError{Reason: "no positive message budget is available for compaction"}
+	}
+	if base.recoveryControl == nil {
+		return messageBudget, nil
+	}
+	textTokens, multimodal, err := estimateProviderMessages(
+		[]llm.Message{*base.recoveryControl}, estimator, base.multimodalTokensPerItemReserve,
+	)
+	if err != nil {
+		return 0, &RequestEnvelopeError{Reason: "request control estimate failed", Cause: err}
+	}
+	if multimodal.State != llm.EstimateKnown || textTokens >= messageBudget {
+		return 0, &RequestEnvelopeError{Reason: "request control exhausts the compaction budget"}
+	}
+	return messageBudget - textTokens, nil
 }
 
 func effectiveCandidateOptions(candidate llm.ResolvedCandidateHandle, model llm.ModelSpec, requested llm.GenerationOptions) (llm.GenerationOptions, error) {
@@ -332,6 +363,10 @@ func accountedMessageEstimate(textTokens int, multimodal llm.RequestEnvelopeTerm
 }
 
 func estimateProviderMessages(messages []llm.Message, estimator compaction.TokenEstimator, multimodalTokensPerItemReserve int) (int, llm.RequestEnvelopeTerm, error) {
+	return estimateProviderMessageTokens(messages, estimator, multimodalTokensPerItemReserve, false)
+}
+
+func estimateProviderMessageTokens(messages []llm.Message, estimator compaction.TokenEstimator, multimodalTokensPerItemReserve int, metadataOnly bool) (int, llm.RequestEnvelopeTerm, error) {
 	if multimodalTokensPerItemReserve < 0 {
 		return 0, llm.RequestEnvelopeTerm{}, errors.New("multimodal per-item reserve must not be negative")
 	}
@@ -366,21 +401,20 @@ func estimateProviderMessages(messages []llm.Message, estimator compaction.Token
 		if err := addText(message.ToolCallID); err != nil {
 			return 0, multimodal, err
 		}
-		if message.ContentBlocks == nil {
-			if err := addText(message.Content); err != nil {
-				return 0, multimodal, err
-			}
-		} else {
-			for _, block := range message.ContentBlocks {
-				switch block.Type {
-				case "text":
-					if err := addText(block.Text); err != nil {
-						return 0, multimodal, err
+		if !metadataOnly {
+			if message.ContentBlocks == nil {
+				if err := addText(message.Content); err != nil {
+					return 0, multimodal, err
+				}
+			} else {
+				for _, block := range message.ContentBlocks {
+					if block.Type == "text" {
+						if err := addText(block.Text); err != nil {
+							return 0, multimodal, err
+						}
+					} else {
+						unknownBlocks++
 					}
-				case "image_url":
-					unknownBlocks++
-				default:
-					unknownBlocks++
 				}
 			}
 		}
@@ -468,12 +502,7 @@ func preparedCompactionMessageBudget(messages []llm.Message, estimator compactio
 	if estimator == nil || messageBudget < 0 || multimodalTokens < 0 || multimodalTokens > messageBudget {
 		return 0, &RequestEnvelopeError{Reason: "compaction message budget or estimator is unavailable"}
 	}
-	metadata := append([]llm.Message(nil), messages...)
-	for index := range metadata {
-		metadata[index].Content = ""
-		metadata[index].ContentBlocks = nil
-	}
-	_, _, err := estimateProviderMessages(metadata, estimator, 0)
+	_, _, err := estimateProviderMessageTokens(messages, estimator, 0, true)
 	if err != nil {
 		return 0, &RequestEnvelopeError{Reason: "compaction message metadata estimate failed", Cause: err}
 	}

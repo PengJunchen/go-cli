@@ -659,4 +659,7 @@ type RuntimeConfig struct {
 	MaxSkills      int    `json:"max_skills"`
 	MaxPromptBytes int    `json:"max_prompt_bytes"`
 	MaxMCPServers  int    `json:"max_mcp_servers"`
+	// PreferredTools assigns available disclosure slots to exact tool names.
+	// A non-nil empty list clears preferences from lower-priority configuration.
+	PreferredTools []string `json:"preferred_tools"`
 }

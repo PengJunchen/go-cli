@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -168,6 +170,27 @@ func TestRequestEnvelopeUsesCandidateInputCapacityAndFrozenOutputReserve(t *test
 
 func r3TokenPointer(value int) *int { return &value }
 
+func TestPreparedEnvelopeCompactionReservesRecoveryControl(t *testing.T) {
+	candidate := requestEnvelopeCandidate(t, llm.ModelInfo{Name: "control-reserve", InputTokenLimit: 10000})
+	proposal := llm.CandidateProposal{Candidate: candidate}
+	control := llm.Message{
+		Role: llm.RoleSystem, Content: strings.Repeat("c", 20),
+		Runtime: llm.RuntimeMetadata{Source: llm.SourceRef{Kind: llm.SourceEphemeral}},
+	}
+	messages := []llm.Message{
+		{Role: llm.RoleSystem, Content: "s"},
+		{Role: llm.RoleUser, Content: strings.Repeat("h", 90)},
+		{Role: llm.RoleUser, Content: strings.Repeat("n", 20)},
+	}
+	plan, kept, current, err := prepareAdmittedRequestPlan(t.Context(), proposal, messages, 2,
+		preparedRequestBase{recoveryControl: &control}, nil, nil, compaction.NewTruncatingCompactor(),
+		durableRuneCountEstimator{}, 170)
+	require.NoError(t, err)
+	require.Equal(t, []llm.Message{messages[0], messages[2]}, kept)
+	require.Equal(t, 1, current)
+	require.Equal(t, []llm.Message{messages[0], messages[2], control}, plan.Messages())
+}
+
 func requestEnvelopeCandidate(t *testing.T, info llm.ModelInfo) llm.ResolvedCandidateHandle {
 	t.Helper()
 	const providerID = "core-request-envelope-metadata-test"
@@ -317,37 +340,16 @@ func TestPreparedCompactionDropsOversizedOldMetadataAtExactBoundary(t *testing.T
 	estimator := oneTokenPerNonEmptyText{}
 	const budget = 12
 
-	for _, test := range []struct {
-		name    string
-		compact func() ([]llm.Message, int, error)
-	}{
-		{
-			name: "prepared request",
-			compact: func() ([]llm.Message, int, error) {
-				return compactPreparedMessages(context.Background(), messages, nil, nil,
-					compaction.NewTruncatingCompactor(), estimator, budget, 0, len(messages)-1)
-			},
-		},
-		{
-			name: "provider overflow recovery",
-			compact: func() ([]llm.Message, int, error) {
-				return compactPreparedOverflowRequest(context.Background(), messages, len(messages)-1, nil,
-					compaction.NewTruncatingCompactor(), estimator, budget)
-			},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			compacted, currentIndex, err := test.compact()
-			require.NoError(t, err)
-			require.Equal(t, len(compacted)-1, currentIndex)
-			require.Equal(t, []llm.Message{system, keptCall, keptReceipt, current}, compacted,
-				"keep the exact-fit latest tool-call group and current input, while dropping old metadata")
-			tokens, _, err := estimateProviderMessages(compacted, estimator, 0)
-			require.NoError(t, err)
-			require.Equal(t, budget, tokens, "the retained provider-visible messages should fit exactly")
-			require.Equal(t, before, messages, "compaction must not mutate the original request")
-		})
-	}
+	compacted, currentIndex, _, err := compactPreparedMessagesForAdmission(t.Context(), messages,
+		nil, nil, compaction.NewTruncatingCompactor(), estimator, budget, 0, len(messages)-1)
+	require.NoError(t, err)
+	require.Equal(t, len(compacted)-1, currentIndex)
+	require.Equal(t, []llm.Message{system, keptCall, keptReceipt, current}, compacted,
+		"keep the exact-fit latest tool-call group and current input, while dropping old metadata")
+	tokens, _, err := estimateProviderMessages(compacted, estimator, 0)
+	require.NoError(t, err)
+	require.Equal(t, budget, tokens, "the retained provider-visible messages should fit exactly")
+	require.Equal(t, before, messages, "compaction must not mutate the original request")
 }
 
 func TestPreparedCompactionMessageBudgetValidatesMetadataWithoutReservingIt(t *testing.T) {
@@ -368,6 +370,36 @@ func TestPreparedCompactionMessageBudgetValidatesMetadataWithoutReservingIt(t *t
 	lessBudget, err := preparedCompactionMessageBudget(messages, estimator, 12, 7)
 	require.NoError(t, err, "history metadata must not be pre-reserved before the compactor can remove it")
 	require.Equal(t, 5, lessBudget, "the multimodal reserve must be subtracted once")
+}
+
+func BenchmarkPreparedCompactionMessageBudget(b *testing.B) {
+	estimator := compaction.NewCompositeTokenEstimator(0)
+	text := strings.Repeat("historical content 历史上下文\n", 64)
+	for _, size := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("messages_%d", size), func(b *testing.B) {
+			messages := make([]llm.Message, size)
+			for i := range messages {
+				messages[i] = llm.Message{Role: llm.RoleUser, Content: text}
+				if i%10 == 0 {
+					messages[i].ContentBlocks = []llm.ContentBlock{
+						{Type: "text", Text: text},
+						{Type: "image_url", ImageURL: &llm.ImageURL{URL: "https://example.invalid/image"}},
+					}
+				}
+				if i%20 == 1 {
+					messages[i] = llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{
+						ID: "call-id", Name: "tool", Args: map[string]any{"filter": map[string]any{"terms": []any{"test", "file"}}},
+					}}}
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if budget, err := preparedCompactionMessageBudget(messages, estimator, 500000, 5000); err != nil || budget != 495000 {
+					b.Fatalf("invalid budget %d: %v", budget, err)
+				}
+			}
+		})
+	}
 }
 
 type requestMetadataEstimator struct {

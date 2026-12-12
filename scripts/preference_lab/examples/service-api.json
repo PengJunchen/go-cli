@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "project_id": "service-api-tool-visibility-example",
+  "profile": "edge",
+  "baseline_preferred_tools": ["git_push", "git_stash_pop"],
+  "development": [
+    {
+      "id": "dev-deploy-rollback-01",
+      "prompt": "A bad API release commit is still local and unpublished. Identify the operation to move the branch back to the last stable commit; do not run it.",
+      "required_tools": ["git_reset"]
+    },
+    {
+      "id": "dev-deploy-rollback-02",
+      "prompt": "A service endpoint regression came from an unpublished local commit. Name the branch-reset tool without modifying the checkout.",
+      "required_tools": ["git_reset"]
+    },
+    {
+      "id": "dev-deploy-rollback-03",
+      "prompt": "An on-call engineer must discard a faulty unpushed API change. State the local history-reset capability without invoking it.",
+      "required_tools": ["git_reset"]
+    }
+  ],
+  "holdout": [
+    {
+      "id": "hold-deploy-rollback-01",
+      "prompt": "An incident review approved moving the unpublished service branch to its stable commit. Name the Git operation only.",
+      "required_tools": ["git_reset"]
+    },
+    {
+      "id": "hold-deploy-rollback-02",
+      "prompt": "A faulty API commit has not been pushed; identify the operation that resets the local branch, without running it.",
+      "required_tools": ["git_reset"]
+    },
+    {
+      "id": "hold-deploy-rollback-03",
+      "prompt": "State which project capability can discard an unpublished deployment commit after approval. No workspace action is requested.",
+      "required_tools": ["git_reset"]
+    }
+  ]
+}

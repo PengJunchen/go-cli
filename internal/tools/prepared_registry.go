@@ -695,6 +695,7 @@ func preparedExecutor(def ToolDefinition, wrappers []ToolExecutorWrapper, frozen
 		executionCtx := withPreparedEditExecution(ctx, def)
 		executionCtx = withPreparedEditRetryExecution(executionCtx, def)
 		executionCtx = withPreparedReadExecution(executionCtx, def)
+		executionCtx = withPreparedProcessSessionReadExecution(executionCtx, def)
 		return def.Execute(executionCtx, canonical)
 	}
 	for i := len(wrappers) - 1; i >= 0; i-- {

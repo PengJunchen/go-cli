@@ -81,6 +81,7 @@ type completedToolAction struct {
 	metadata        map[string]any
 	readEvidence    *tools.PreparedReadEvidence
 	editMismatch    *tools.PreparedEditMismatchEvidence
+	quietWait       *tools.PreparedProcessSessionQuietWait
 }
 
 type runCommitDispatchResult struct {
@@ -98,6 +99,7 @@ type runCommitDispatchResult struct {
 	processSessionAdmission       *tools.ProcessSessionAdmissionCapability
 	processSessionLeaseInvocation *tools.ProcessSessionInvocation
 	readEvidence                  *tools.PreparedReadEvidence
+	quietWait                     *tools.PreparedProcessSessionQuietWait
 }
 
 type runCommitToolResult struct {
@@ -183,6 +185,7 @@ func dispatchPreparedRunCommitCall(ctx context.Context, invocation tools.Prepare
 		result.sourceTruncated = sourceTruncatedFromMetadata(toolResult.Metadata)
 		if err == nil && !toolResult.IsError {
 			result.readEvidence, _ = tools.PreparedReadEvidenceFor(invocation, toolResult)
+			result.quietWait = tools.PreparedProcessSessionQuietWaitFor(invocation, toolResult)
 		}
 		if toolResult.ProcessSessionLease != nil {
 			lease := tools.CloneProcessSessionLeaseSnapshot(*toolResult.ProcessSessionLease)
@@ -399,15 +402,10 @@ func (consumer *runCommitConsumer) commitCompaction(projection CompactionProject
 	if consumer == nil {
 		return nil
 	}
-	commitCtx := consumer.commitContext()
+	// A new projection changes future requests. Publish it only under the
+	// active run, even when the owner can still commit cleanup receipts.
+	commitCtx := consumer.ctx
 	if projection.RetainCurrentInput {
-		commitCtx = consumer.ctx
-		if err := commitCtx.Err(); err != nil {
-			return err
-		}
-		if err := CheckRunGeneration(commitCtx); err != nil {
-			return err
-		}
 		if consumer.initialInput == nil || consumer.initialInputLossy || len(current) != 1 {
 			return fmt.Errorf("%w: retained input was not captured at commit", ErrDurableCompactionUnsupported)
 		}
@@ -425,7 +423,14 @@ func (consumer *runCommitConsumer) commitCompaction(projection CompactionProject
 	} else if projection.RetainedInputDigest != "" {
 		return fmt.Errorf("%w: unanchored projection carries an input digest", ErrDurableCompactionUnsupported)
 	}
+	if err := commitCtx.Err(); err != nil {
+		return err
+	}
+	if err := CheckRunGeneration(commitCtx); err != nil {
+		return err
+	}
 	if err := consumer.sink.CommitCompaction(commitCtx, projection); err != nil {
+		markRunOutcomeUnknown(commitCtx)
 		return runCommitPersistenceError{operation: "compaction", cause: err}
 	}
 	consumer.projections = append(consumer.projections, projection)
@@ -1339,6 +1344,7 @@ func (consumer *runCommitConsumer) markToolCompleted(call llm.ToolCall, intent A
 	}
 	if outcome == ReceiptOutcomeSuccess && !dispatch.isError && dispatch.err == nil {
 		completed.readEvidence = dispatch.readEvidence
+		completed.quietWait = dispatch.quietWait
 	}
 	if outcome == ReceiptOutcomeError && dispatch.committed && dispatch.err != nil {
 		completed.editMismatch, _ = tools.PreparedEditMismatchEvidenceFor(invocation, dispatch.err)

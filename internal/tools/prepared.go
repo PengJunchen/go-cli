@@ -1051,6 +1051,7 @@ func (p *preparedInvocation) commitAndInvoke(ctx context.Context) (*ToolResult, 
 	executeCtx = withPreparedBashInvocation(executeCtx, p)
 	executeCtx = withPreparedEditInvocation(executeCtx, p)
 	executeCtx = withPreparedReadInvocation(executeCtx, p)
+	executeCtx = withPreparedProcessSessionReadInvocation(executeCtx, p)
 	if p.completionProof == CompletionOwnedProcessGroupJoined || p.completionProof == completionScopedSearchJoined || p.completionProof == completionLocalProcessOrPrestartNoProcessJoined {
 		executeCtx = withPreparedCompletionReporter(executeCtx, func(proof PreparedCompletionProof, done <-chan struct{}) {
 			p.completion.attach(proof, done)

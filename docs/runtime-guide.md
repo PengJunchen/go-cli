@@ -119,6 +119,21 @@ Review the changes described below and explain concrete risks.
 
 Type `/review the authentication changes` to submit the Markdown body followed by a blank line and `the authentication changes`. Trailing arguments are joined with spaces and appended; the command does not interpolate placeholders. These files store reusable prompts, not standalone shell commands. They load when the interactive command table is built; edit them and restart to refresh the table. Project command files require source trust.
 
+### Prefer particular tools
+
+Set `runtime.preferred_tools` in personal settings or trusted project configuration to prioritize already available tools when the model's tool list is shortened.
+
+```yaml
+runtime:
+  preferred_tools:
+    - git_status
+    - mcp__docs__lookup
+```
+
+List up to 16 unique, exact tool names in priority order. Use `preferred_tools: []` to clear an inherited list. The default profile keeps `tool_search` available when it shortens the list to 30 tools. It places trusted search results and explicit preferences ahead of the built-in `read`, `edit`, `bash`, `grep`, and `process_session`, then fills the remaining slots by relevance. The edge profile keeps its core tools available and uses a 12-tool list. Names outside the current tool scope are ignored. A preferred MCP tool can appear after its server is loaded, and execution still uses the usual policy and approvals. In dynamic mode, supported `/reload` changes apply to the next run after any required project trust verification. In regular mode, restart to apply changes.
+
+Tool selection only projects tools from the current authorized catalog; a preference changes visibility priority, not access. For cache-friendly follow-ups, keep ordinary short questions on the same task and let the current tool set carry over when it is sufficient. An explicit request for a new tool, a clear task switch, context compaction, or a change to trusted sources or available tools can rebuild the selection and request prefix. Whether a provider reuses that prefix in its cache depends on the provider and protocol.
+
 ## Configured command tools
 
 Use `tools.custom_tools` when an existing executable can do the job. This avoids writing a plugin or worker protocol. The executable receives the model's `input` as **one literal argument**, appended after configured command arguments and `args`; it is not automatically expanded by a shell.
@@ -404,6 +419,8 @@ While idle in an interactive conversation:
 
 For compatibility, `/session resume <current-entry-id>` also selects an entry in the current file; prefer `/session entry` (or `/session resume --entry <id>`) to make that intent clear. `@session:<entry-id>` quotes a visible transcript entry from the selected physical session, including another branch. It does not navigate, execute recorded tools, or expose execution-only journal entries.
 
+During a running turn, a steering instruction is delivered as user input between model iterations; it does not interrupt an active model request. With `session.store_path` enabled, the input is part of the saved transcript. If work is interrupted, resume the exact physical session and inspect pending actions before retrying. `/retry` starts a fresh attempt and does not undo prior effects.
+
 `/retry` preserves previous effects and uses fresh execution identities; it is not rollback. `/compact` may make an auxiliary model request when summary compaction is configured, preferring the configured small model. It reports when the conversation already fits. Stored summaries are historical context, not new instructions or execution authority. History operations cannot hide an unresolved run or bypass its pending-action checks. Session snapshots and general schema migration remain unsupported.
 
 For persistent sessions, `compaction.strategy: truncating` replaces an older prefix in the model context with a fixed omission notice, then retains an exact, unchanged recent suffix. It makes no factual summary; the complete older records remain saved. The default `micro_first`/`unified` strategy can use this same truncation when no summarizer is configured, or when the built-in summarizer's own local sizing checks determine that its summary cannot fit. Without a summarizer there is no summary-model request; the truncation fallback itself never requests another summary. Provider errors, cancellation, denied requests, unresolved resource cleanup, and persistence failures still return errors rather than trigger fallback. If the budget cannot accommodate the omission notice while preserving required system instructions, the current input, and complete tool exchanges, compaction fails explicitly. Choose summary compaction when you want a semantic account of older context, or truncation when an honest omission is sufficient.
@@ -461,6 +478,12 @@ Only completed user/assistant text is eligible. Tool output, historical imports,
 Legacy records without workspace attribution remain unchanged and manually visible when that store is selected, but are never automatically injected into another project's prompt. A newly stated fact can be learned with proper project attribution even if an old unscoped record contains the same text. If the optional store is busy or unavailable, the CLI reports the issue and continues without memory for that invocation; JSON output remains separate from diagnostics.
 
 ## Execution and platform boundaries
+
+### Long-running command sessions
+
+Use `process_session start` for commands that may outlast a normal shell call, then read output with the returned `session_id`. For local process sessions, `read` accepts `wait_ms` from 0 to 20,000; a positive value waits at the output tail for new output, process exit, or the deadline. When a command is quiet and still running, use this wait instead of rapid empty reads. Continue from `next_offset` so output is not skipped. An empty read with status `running` is not completion. Treat a returned `exit_code` as the confirmed command result (`0` means success); if the exit code is absent, use `status` to diagnose and report completion as unconfirmed.
+
+The repository container image starts the CLI through `tini`, which forwards signals and reaps exited descendants of managed process sessions. For a custom Docker image, use `docker run --init` so the container has an init process with the same role. Process cleanup and a final exit code still depend on the CLI's managed-session checks.
 
 The CLI's managed command/Git/PR tools, state tools, built-in MCP transports, and host-owned worker requests support persistent execution through their specific completion contracts. A generic callback, custom registry replacement, or substituted client does not inherit that contract. A registered name in `/tools` establishes availability for discovery, not universal execution support. A known local process result is not a guarantee that every remote effect was rolled back or completed; uncertain remote results stay unknown.
 

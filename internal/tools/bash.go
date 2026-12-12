@@ -327,7 +327,7 @@ func (t *BashTool) Execute(ctx context.Context, call ToolCall) (*ToolResult, err
 
 // PromptGuidelines returns usage hints for the bash tool.
 func (t *BashTool) PromptGuidelines() []string {
-	return []string{"Use bash for shell commands. Avoid using cat/sed/grep - use read/edit/grep tools instead"}
+	return []string{"Use bash for shell commands. Prefer dedicated file tools from the current tool list for reading, editing, or searching."}
 }
 
 // envSlice converts the tool's environment map to "K=V" entries suitable for

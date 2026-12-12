@@ -14,6 +14,19 @@ import (
 // input.
 type TruncatingCompactor struct{}
 
+type durablePressureHeadroomKey struct{}
+
+// WithDurablePressureHeadroom enables bounded growth room for built-in
+// omissions during ordinary durable request admission.
+func WithDurablePressureHeadroom(ctx context.Context, compactor Compactor) context.Context {
+	switch compactor.(type) {
+	case *TruncatingCompactor, *UnifiedCompactor:
+		return context.WithValue(ctx, durablePressureHeadroomKey{}, true)
+	default:
+		return ctx
+	}
+}
+
 // Compile-time assertion that TruncatingCompactor satisfies Compactor.
 var _ Compactor = (*TruncatingCompactor)(nil)
 
@@ -49,7 +62,8 @@ func (c *TruncatingCompactor) Compact(ctx context.Context, items []TurnItem, max
 	)
 
 	if hasDurableSource(normalized) {
-		return truncateDurablePrefix(normalized, groups, maxTokens, estimator)
+		headroom, _ := ctx.Value(durablePressureHeadroomKey{}).(bool)
+		return truncateDurablePrefix(normalized, groups, maxTokens, tokensBefore, estimator, headroom)
 	}
 
 	result := make([]TurnItem, 0, len(normalized))

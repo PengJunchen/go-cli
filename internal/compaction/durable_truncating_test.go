@@ -92,9 +92,11 @@ type borrowedSummaryFailure struct{ err error }
 func (s borrowedSummaryFailure) Summarize(context.Context, string) (string, error) { return "", s.err }
 
 func TestUnifiedDurableUsesTypedTruncationForKnownLocalSummaryLimit(t *testing.T) {
-	for _, summary := range []Compactor{nil, NewSummaryCompactor(nil), NewSummaryCompactor(&fakeSummarizer{summary: strings.Repeat("summary ", 200)}, WithMaxSummaryTokens(1000))} {
+	oversized := &fakeSummarizer{summary: strings.Repeat("summary ", 200)}
+	for _, summary := range []Compactor{nil, NewSummaryCompactor(nil), NewSummaryCompactor(oversized, WithMaxSummaryTokens(1000))} {
 		router := NewUnifiedCompactor(WithSummary(summary))
-		result, err := router.Compact(t.Context(), durableTruncatingItems(), 300, runeCountEstimator{})
+		ctx := WithDurablePressureHeadroom(t.Context(), router)
+		result, err := router.Compact(ctx, durableTruncatingItems(), 300, runeCountEstimator{})
 		require.NoError(t, err)
 		require.Equal(t, StrategyTruncating, result.Strategy)
 		require.NotNil(t, result.NewProjection)
@@ -102,6 +104,7 @@ func TestUnifiedDurableUsesTypedTruncationForKnownLocalSummaryLimit(t *testing.T
 		require.Equal(t, llm.SourceThrough{PriorHistoryCount: 2}, result.NewProjection.Through)
 		require.LessOrEqual(t, EstimateTokens(result.Items, runeCountEstimator{}), 300)
 	}
+	require.Len(t, oversized.conversations(), 1, "local omission must not retry an auxiliary summary")
 }
 
 func TestUnifiedDurableDoesNotTrustSelfReportedOrBorrowedLocalFailure(t *testing.T) {

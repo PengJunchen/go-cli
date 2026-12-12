@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -82,6 +83,7 @@ func (d *dynamicRuntime) AcquireRun(ctx context.Context) (context.Context, core.
 	ctx = core.WithRunContextToolInterceptor(ctx, plan.interceptor)
 	ctx = core.WithRunPostToolActions(ctx, plan.postToolActions)
 	ctx = core.WithRunToolRegistry(ctx, plan.registry)
+	ctx = core.WithRunPreferredTools(ctx, plan.resources.PreferredTools)
 	guard := &runtimeCapabilityGuard{lease: lease, bindings: plan.bindings, plan: plan}
 	if fence, err := tools.DispatchFenceFromRegistry(plan.registry); err == nil {
 		guard.policyFence = fence
@@ -175,6 +177,15 @@ func (d *dynamicRuntime) prepare(ctx context.Context, catalog *skill.Catalog, bi
 		return capability.Snapshot{}, nil, err
 	}
 	sources = append(sources, capability.Source{ID: "config-hooks", Kind: "hook-plan", Content: hookBytes})
+	resources := d.state.rc.Runtime
+	resources.PreferredTools = slices.Clone(resources.PreferredTools)
+	if len(resources.PreferredTools) > 0 {
+		data, err := json.Marshal(resources.PreferredTools)
+		if err != nil {
+			return capability.Snapshot{}, nil, err
+		}
+		sources = append(sources, capability.Source{ID: "preferred-tools", Kind: "tool-disclosure", Content: data})
+	}
 	options := d.state.runtimePromptOptions
 	options.Skills = infos
 	definitions := input.definitions
@@ -249,7 +260,7 @@ func (d *dynamicRuntime) prepare(ctx context.Context, catalog *skill.Catalog, bi
 	if d.state.hookMgr != nil {
 		postActions = d.state.hookMgr.PreparedPostToolActions
 	}
-	plan := &runtimePlan{postToolActions: postActions, bindings: bindings, catalog: catalog, binding: binding, registry: d.state.tr, hooks: d.state.hookChain, skills: infos, promptOptions: options, interceptor: interceptor, promptBudget: d.state.rc.Runtime.MaxPromptBytes, promptCompiler: compiler, resources: d.state.rc.Runtime}
+	plan := &runtimePlan{postToolActions: postActions, bindings: bindings, catalog: catalog, binding: binding, registry: d.state.tr, hooks: d.state.hookChain, skills: infos, promptOptions: options, interceptor: interceptor, promptBudget: d.state.rc.Runtime.MaxPromptBytes, promptCompiler: compiler, resources: resources}
 	return snapshot, plan, nil
 }
 

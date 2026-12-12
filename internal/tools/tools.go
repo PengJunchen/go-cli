@@ -40,6 +40,7 @@ type ToolResult struct {
 	// original run's workspace admission while its lease remains active.
 	ProcessSessionAdmission *ProcessSessionAdmissionCapability `json:"-"`
 	preparedReadEvidence    *PreparedReadEvidence
+	processSessionQuietWait *PreparedProcessSessionQuietWait
 }
 
 // ExecutionMode describes how a set of tool calls should be run.

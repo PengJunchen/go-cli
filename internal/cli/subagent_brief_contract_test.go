@@ -34,7 +34,12 @@ func TestDelegationBriefProviderContract(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		override bool
-	}{{name: "researcher-default"}, {name: "explicit-system-override", override: true}} {
+		dynamic  bool
+	}{
+		{name: "researcher-default"},
+		{name: "researcher-compact", dynamic: true},
+		{name: "explicit-system-override", override: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configureDurableCLISessionTest(t)
 			t.Chdir(t.TempDir())
@@ -52,6 +57,7 @@ func TestDelegationBriefProviderContract(t *testing.T) {
 			cfg := durablePromptConfig(t, server.URL, store)
 			cfg.Provider.Name = "openai"
 			cfg.Provider.Model = "fixture-model"
+			cfg.Runtime.Dynamic = tc.dynamic
 			out := &bytes.Buffer{}
 			require.NoError(t, newPromptCmd(out).Run(t.Context(), cfg, []string{"-approve=auto", parentCanary}))
 			bodies := script.requestBodies()
@@ -61,6 +67,7 @@ func TestDelegationBriefProviderContract(t *testing.T) {
 				require.NoError(t, json.Unmarshal([]byte(body), &requests[i]))
 				require.Equal(t, "fixture-model", requests[i].Model)
 			}
+			t.Logf("dynamic=%t first_request_bytes=%d schemas=%d", tc.dynamic, len(bodies[0]), len(requests[0].Tools))
 			var description string
 			for _, tool := range requests[0].Tools {
 				if tool.Function.Name == "dispatch_subagent" {

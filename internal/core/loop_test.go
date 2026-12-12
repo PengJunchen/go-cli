@@ -246,16 +246,13 @@ func TestLoopToolDefCache_Hit(t *testing.T) {
 	))
 	loop := NewLoopAgent(WithLLM(model), WithTools(cr))
 
-	// First Run — cache is cold, List is called by buildToolDefinitions
-	// and again by the Run-level toolDefs cache.
+	// First Run takes one catalog snapshot and populates the schema cache.
 	_, err := loop.Run(context.Background(), Submission{Content: "hi"})
 	require.NoError(t, err)
 	firstCount := cr.ListCount()
-	assert.GreaterOrEqual(t, firstCount, 1, "first Run should call List at least once")
+	assert.Equal(t, 1, firstCount, "first Run should list the catalog once")
 
-	// Second Run — buildToolDefinitions returns cached definitions (no List
-	// call for that path). Only the Run-level toolDefs cache calls List,
-	// so the count increases by exactly 1.
+	// A warm schema cache still uses one live catalog snapshot.
 	_, err = loop.Run(context.Background(), Submission{Content: "hi again"})
 	require.NoError(t, err)
 	secondCount := cr.ListCount()
@@ -285,11 +282,11 @@ func TestLoopToolDefCache_InvalidateOnRegister(t *testing.T) {
 	// Register a new tool — this bumps the registry version.
 	require.NoError(t, reg.Register(context.Background(), &nameDescTool{name: "tool_b", description: "does b"}))
 
-	// Second Run — cache should be invalidated, List called again.
+	// Second Run uses one fresh catalog snapshot at the new version.
 	_, err = loop.Run(context.Background(), Submission{Content: "hi again"})
 	require.NoError(t, err)
 	secondCount := cr.ListCount()
-	assert.Greater(t, secondCount, firstCount, "second Run should call List after tool registration")
+	assert.Equal(t, firstCount+1, secondCount, "a version change should still list the catalog once")
 
 	// Verify the second Run's tools include the newly registered tool.
 	callLog := model.CallLog()
@@ -303,8 +300,7 @@ func TestLoopToolDefCache_InvalidateOnRegister(t *testing.T) {
 }
 
 // TestLoopToolDefCache_NonVersionedRegistry verifies that a registry without
-// Version() still benefits from caching (version stays 0, cache always valid
-// after first build).
+// a usable version still builds schemas from one catalog snapshot per run.
 func TestLoopToolDefCache_NonVersionedRegistry(t *testing.T) {
 	toolSrv := mock.NewMockToolServer()
 	_, err := toolSrv.RegisterReadFileTool("contents")
@@ -323,13 +319,13 @@ func TestLoopToolDefCache_NonVersionedRegistry(t *testing.T) {
 	require.NoError(t, err)
 	firstCount := cr.ListCount()
 
-	// Second Run — MockToolServer has no Version(), so cache is always valid.
-	// Only the Run-level toolDefs cache calls List (count increases by 1).
+	// MockToolServer has no Version(), so each run rebuilds the schema snapshot
+	// from a single List call.
 	_, err = loop.Run(context.Background(), Submission{Content: "again"})
 	require.NoError(t, err)
 	secondCount := cr.ListCount()
 	assert.Equal(t, firstCount+1, secondCount,
-		"non-versioned registry should still cache tool defs (only Run-level cache calls List)")
+		"non-versioned registry should list once for each schema snapshot")
 }
 
 // TestLoopToolDefCache_InvalidateOnRegister_MiddlewareRegistry verifies that
@@ -406,9 +402,7 @@ func TestLoop_RunListCalledOnce(t *testing.T) {
 	))
 	loop := NewLoopAgent(WithLLM(model), WithTools(cr))
 
-	// Pre-warm the buildToolDefinitions cache so it doesn't call List
-	// during Run (its List call is version-cached and separate from the
-	// Run-level cache we are testing).
+	// Pre-warm the versioned schema cache before measuring the Run.
 	_, err := loop.buildToolDefinitions(context.Background())
 	require.NoError(t, err)
 
